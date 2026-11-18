@@ -96,7 +96,7 @@ def trap_check(invocation, code, site, message="unreachable"):
 
 
 def direct():
-    large = "v128 " * 128
+    large = "i64 " * 256
     original = compile_wat("direct-source", f"""(module
       (func $leaf (param i32) (result i32 i64)
         (local {large})
@@ -215,7 +215,7 @@ def recursion():
       local.get 0 i32.eqz
       if i32.const 77 i64.const 88 return end
       local.get 0 i32.const 1 i32.sub call $%s"""
-    large = "v128 " * 96
+    large = "i64 " * 192
     source = compile_wat("recursion-source", '(module (export "run" (func $a)) '
                          f'(func $a {work % (large, "b")}) (func $b {work % (large, "a")}))')
     _, costs = instrument("recursion-audit", source)
@@ -253,7 +253,7 @@ def imported_start_and_table():
 
 def typed_growth():
     source = compile_wat("typed-growth-source", """(module
-      (type $v (func (param v128) (result v128 i64)))
+      (type $v (func (param i64) (result i64 i64)))
       (table 1 1 funcref)
       (memory 1 3)
       (elem (i32.const 0) func $wide)
@@ -264,8 +264,7 @@ def typed_growth():
     flags = ["--max-table-elements", 1, "--max-memory-pages", 3]
     _, costs = instrument("typed-growth-audit", source, flags=flags)
     output, _ = instrument("typed-exact", source, costs[0] + costs[1], 2, flags=flags)
-    vector = "(v128.const i32x4 11 22 33 44)"
-    expected = f'(assert_return (invoke "wide" {vector}) {vector} (i64.const 2))'
+    expected = '(assert_return (invoke "wide" (i64.const 11)) (i64.const 11) (i64.const 2))'
     for name, module in (("typed-original", source), ("typed-exact", output)):
         run(name, module, expected)
     # A generated helper executes as part of the caller's reservation.

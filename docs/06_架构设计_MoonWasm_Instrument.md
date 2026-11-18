@@ -105,6 +105,6 @@ P0/P1/P2 的参数、选择规则和默认布局在调优集上冻结，最终�
 - [wasm-instrument 栈限制](https://github.com/paritytech/wasm-instrument/blob/master/src/stack_limiter/mod.rs)：调用前检查、wrapper 和 trap 后计数失配风险。
 - [Wasmtime 中断语义](https://docs.wasmtime.dev/examples-interrupting-wasm.html)：Fuel 与 epoch 的确定性区别。
 
-以上是设计参考，不是本项目实现证据，也不直接复制代码。引用上游具体实现时应在实现任务中固定 commit。S01 已用四个真实产物核实输入特性（单 memory、内部固定 funcref table + call_indirect、bulk memory copy/fill、真实 start section、WASI 函数 import、16 条 SIMD 指令与 v128 类型），解析与独立验证均通过。仍未验证的最大风险：栈模板与 v128 成本上界的完整性、Linux 认证环境可用性、两个引擎上的完整保护开销。
+以上是设计参考，不是本项目实现证据，也不直接复制代码。引用上游具体实现时应在实现任务中固定 commit。S01 已用四个真实产物核实输入特性（单 memory、内部固定 funcref table + call_indirect、bulk memory copy/fill、真实 start section、WASI 函数 import、16 条 SIMD 指令与 v128 类型），解析与独立验证均通过；S25 起该 SIMD 子集按申报书收敛为全部拒绝，负载以标量实现重建。仍未验证的最大风险：栈模板与 v128 成本上界的完整性、Linux 认证环境可用性、两个引擎上的完整保护开销。
 
 成熟项目的参考依据及不适用边界见 [10](10_成熟项目参考与性能决策.md)。插桩后优化会使原栈成本、site映射与manifest认证失效，必须重新验证；不能仅凭二进制validate通过沿用旧保证。

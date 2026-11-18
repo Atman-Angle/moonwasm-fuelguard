@@ -60,9 +60,7 @@
 | 未声明 import | DENY | — | — | — | — | — | — | 生产默认拒绝；S09 |
 | mutable / immutable global（i32/i64） | ALLOW | PASS | PASS | NOT_IMPL | NOT_IMPL | NOT_IMPL | NOT_RUN | F0–F3；S05/S06 |
 | 模块内定义的 mutable / immutable f64 global | ALLOW | PASS | PASS | PASS | PASS | PASS | PASS | S16 补齐冻结的 F1；导入全局仍限 i32/i64 |
-| SIMD 最小子集（第 4 节 16 条）+ v128 值类型 | ALLOW | PASS | PASS | NOT_IMPL | NOT_IMPL | NOT_IMPL | NOT_RUN | F1/F2/F3；S01 决策纳入；S04/S10/S16 扩展 |
-| relaxed SIMD | DENY | — | — | — | — | — | — | 无证据且语义不确定；S09 |
-| 第 4 节 16 条允许清单之外的 SIMD 指令（如 `v128.const`） | DENY | — | — | — | — | — | — | 按具体 opcode 判定；清单内的两条 `extract_lane` 仍允许；新增须先补证据与六项覆盖 |
+| SIMD 指令（全部，含 relaxed）与 v128 值类型 | DENY | PASS（拒绝路径） | PASS（拒绝路径） | PASS | PASS | PASS | PASS | S25：申报书范围外；preflight 对全部 SIMD opcode 与 v128 值类型显式拒绝；A15 有 16 条逐类边界 + relaxed 边界；负载已去 SIMD 重建 |
 | GC 类型 / struct / array / i31 / ref.cast | DENY | — | — | — | — | — | — | 现有 policy 已拒绝；S09 |
 | component model / 多模块链接 | DENY | — | — | — | — | — | — | S09 |
 | memory64 / 共享 memory / threads / atomics | DENY | — | — | — | — | — | — | S09 |
@@ -73,38 +71,18 @@
 | custom section（name/producers/未知） | ALLOW | PASS | PASS | NOT_IMPL | NOT_IMPL | NOT_IMPL | NOT_RUN | F0–F3；保留并计入字节上限；重复插桩标记扫描；S09/S14 |
 | 已带本工具插桩标记 / 保留诊断名冲突 / 未知费用模型 | DENY | — | — | — | — | — | — | S09/S14；A15/A23 |
 
-## 4. SIMD 最小子集（冻结）
+## 4. SIMD（全部拒绝，冻结）
 
-S01 实测：F1/F2/F3 **全部**发射 SIMD，来自 MoonBit core 的字符串/数组例程；`moon build` 无关闭 SIMD 的选项。经用户 2026-11-10 决策，纳入以下**观测到的最小集**，其余 SIMD 与 relaxed SIMD 一律拒绝。
+S01 实测：F1/F2/F3 旧版（依赖 moonbitlang/x 与 bobzhang 库）全部发射同一组 16 条 SIMD 指令与 v128 值类型（来自 MoonBit core 的字符串/数组例程）；`moon build` 无关闭 SIMD 的选项。用户 2026-11-10 曾决策纳入该观测最小子集。
 
-| 指令 | F1 | F2 | F3 | 计费形态 | 栈影响 |
-| --- | --- | --- | --- | --- | --- |
-| v128.load | 13 | 13 | 4 | 静态权重；可能 trap，按保守边界处理 | 产生 1 个 v128 操作数栈值 |
-| v128.store | 1 | 1 | 1 | 静态权重；可能 trap | 消耗 1 个 v128 值 |
-| v128.and | 1 | 0 | 0 | 静态权重 | v128 二元 → v128 |
-| v128.or | 3 | 9 | 0 | 静态权重 | v128 二元 → v128 |
-| v128.any_true | 4 | 2 | 0 | 静态权重 | v128 → i32 |
-| i8x16.eq | 2 | 4 | 0 | 静态权重 | v128 二元 → v128 |
-| i8x16.all_true | 2 | 4 | 0 | 静态权重 | v128 → i32 |
-| i8x16.shuffle | 0 | 0 | 1 | 静态权重（16 字节立即数，无运行期长度费用） | v128 二元 → v128 |
-| i16x8.splat | 9 | 5 | 0 | 静态权重 | i32 → v128 |
-| i16x8.eq | 4 | 11 | 0 | 静态权重 | v128 二元 → v128 |
-| i16x8.sub | 2 | 0 | 0 | 静态权重 | v128 二元 → v128 |
-| i16x8.le_u | 2 | 1 | 0 | 静态权重 | v128 二元 → v128 |
-| i16x8.lt_u | 1 | 0 | 0 | 静态权重 | v128 二元 → v128 |
-| i16x8.bitmask | 1 | 3 | 0 | 静态权重 | v128 → i32 |
-| i32x4.extract_lane | 0 | 0 | 4 | 静态权重 | v128 → i32 |
-| i64x2.extract_lane | 2 | 0 | 2 | 静态权重 | v128 → i64 |
+**2026-11-18 用户决策：申报书（docs/04 第 35 行）为准且不可修改，SIMD 整体在首版范围之外，前述纳入决议作废。** production-v1 现状：
 
-v128 值类型实测：F1 有 32 个 v128 local、1 个含 v128 的签名；F2 有 48 个 v128 local、2 个签名；F3 有 6 个 v128 local、2 个签名。
-
-对后续分片的强制影响：
-
-- **S04**：费用表必须覆盖上述 16 条指令；SIMD 均为静态费用，无动态长度项；`v128.load/store` 属可能 trap 的内存访问，按 05 的保守边界规则切块。
-- **S10**：抽象栈成本必须把 v128 local 与 v128 操作数栈值按 16 字节保守计入；单位换算与帧常量由 S10 冻结并给可审计依据，不得按 i32 等价估算。
-- **S11/S12**：含 v128 的签名与 wrapper 必须保持类型与 multi-value 语义；引用/索引审计覆盖 SIMD 函数。
-- **S16/S17**：双引擎差分必须实际执行字符串/数组 SIMD 路径（F1/F2/F3 已天然覆盖），并单列 NaN 与原生 trap 差异。
-- **S09**：拒绝用例必须包含 relaxed SIMD、未列入的 SIMD 指令（如 `v128.const`）与可变 funcref table。
+- preflight 对全部 SIMD opcode（0xFD 前缀，含 relaxed）与 v128 值类型声明显式拒绝，消息为 "SIMD opcode N outside production-v1 allowlist" / "production-v1 value type"；relaxed SIMD 有独立消息。
+- 费用表（cost_model）不含任何 SIMD 条目；独立预言机与差分语料不含 SIMD 路径。
+- 三个真实负载 fixture 以**自持标量实现**重建（JSON5 扫描器、Lisp 解释器、SHA-256），移除 moonbitlang/x/json5、bobzhang/lisp_interpreter、moonbitlang/x/crypto 依赖；重建后四个负载与五个 holdout 全部零 SIMD（wasm-tools 反汇编核验），工作负载类别与真实性保持不变。
+- 语料于 2026-11-18 重新冻结：`bench/dataset.json`（SHA-256 480f49811c5cf2a43262ce2e9aebb0198aecf0d9a360942a44880a8ed830fc45，含 SHA-256 填充边界修复后的 F3 重建）；旧语料清单保留为 `bench/dataset-v1-simd.json` 仅作历史记录。fixture 工具链为本地 moon 0.1.20261016（原 20261104 WSL 环境随事故丢失，重建时按 bench/README.md 哈希重装）。
+- 栈模型 stack-v1 的 v128 保守计入条款（16 字节）保留为防御性深度，生产路径不可达。
+- A15 拒绝用例覆盖 16 条指令逐类边界与 relaxed 边界（integration/generated/reject.py）。
 
 ## 5. 输入上限（PROVISIONAL，发布前必须由压力测试冻结）
 

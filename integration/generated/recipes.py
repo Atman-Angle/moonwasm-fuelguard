@@ -150,7 +150,8 @@ def table_limit(salt, n, mutated):
                  (("i32", -1),), code=3, site=6, prefix=salt)
 
 
-FAMILIES = (scalar, branch, loop, direct, indirect, bulk, extern, simd, fuel_limit,
+# S25: the simd family moved to rejection cases (production-v1 refuses SIMD).
+FAMILIES = (scalar, branch, loop, direct, indirect, bulk, extern, fuel_limit,
             memory_limit, table_limit)
 
 

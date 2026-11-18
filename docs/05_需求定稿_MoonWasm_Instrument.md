@@ -27,10 +27,10 @@ wasmoon 是产品 runner；Wasmtime 是必须的独立验证工具，不引入�
 
 ## 3. 输入支持契约
 
-生产配置名为 production-v1。每一种特性必须具备解析、验证、计费、栈分析、改写和双运行时测试六项覆盖，才可进入允许表。解析成功不代表支持。第一批支持候选为 wasm32 标量指令、结构化控制流、multi-value、单 memory、单 table、完成动态计费的 bulk memory，以及 S01 实测冻结的 SIMD 最小子集。逐特性允许/拒绝表、六项覆盖状态与输入上限见 [支持矩阵](implementation/support-matrix.md)。
+生产配置名为 production-v1。每一种特性必须具备解析、验证、计费、栈分析、改写和双运行时测试六项覆盖，才可进入允许表。解析成功不代表支持。第一批支持候选为 wasm32 标量指令、结构化控制流、multi-value、单 memory、单 table、完成动态计费的 bulk memory；SIMD 全部拒绝（2026-11-18 决策，见支持矩阵第 4 节）。逐特性允许/拒绝表、六项覆盖状态与输入上限见 [支持矩阵](implementation/support-matrix.md)。
 
 - 最多一个非共享 memory 和一个 table；GC、component、memory64、threads/atomics、tail-call、异常处理、stack switching、多模块链接均拒绝。
-- SIMD 按 S01 决策纳入**观测到的 16 条指令与 v128 值类型**（来自 MoonBit core 字符串/数组例程，三个真实负载全部发射，`moon build` 无关闭选项）；relaxed SIMD 与未列入的 SIMD 指令一律拒绝。v128 local 与操作数栈值必须计入栈成本。新增 SIMD 条目须先有输入证据与六项覆盖，不得默许。
+- SIMD 按 2026-11-18 决策**全部拒绝**（申报书 docs/04 第 35 行为准，S01 的最小子集纳入决议作废）：preflight 拒绝全部 SIMD opcode 与 v128 值类型声明，relaxed SIMD 有独立消息；真实负载以自持标量实现去 SIMD 重建。v128 计入条款在栈模型中保留为防御性深度，生产路径不可达。重新纳入 SIMD 须先修订申报书并补齐六项覆盖，不得默许。
 - call_indirect 仅支持内部固定 funcref table：拒绝该 table 的 import/export、运行期写入/grow/copy/init/fill 和可逃逸函数引用；active element 引用经包装改写。该限制必须在 CLI 诊断中列出。
 - externref table 的增长作为独立覆盖项，引用只作不透明值；引用类型操作逐项允许。不能因支持 externref table.grow 就宣称支持可变 funcref table。
 - 生产配置拒绝 imported memory/table 和 exported table；可导出 memory，但宿主不得在执行期间并发修改或扩容。

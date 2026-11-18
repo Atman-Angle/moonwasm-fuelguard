@@ -14,20 +14,20 @@ ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "_build/s02-runtime"
 FIXTURES = {
     "hello": ("fixtures/hello/hello.wasm", "5050\n111\n190"),
-    "json_parse": ("fixtures/workloads/json_parse/json_parse.wasm", "json5 rounds=200 checksum=68600"),
+    "json_parse": ("fixtures/workloads/json_parse/json_parse.wasm", "json5 rounds=200 checksum=8928400"),
     "lisp_eval": ("fixtures/workloads/lisp_eval/lisp_eval.wasm", "Number(2584)\nNumber(0)"),
     "sha256_hash": (
         "fixtures/workloads/sha256_hash/sha256_hash.wasm",
         "sha256 rounds=32 bytes=4096 checksum=132768\n"
-        "cfd7e96b613a248f444c75aea845bd83f003dcca657dad7c72330bb827d212f6",
+        "words=-807933589 1631200399 1145861550 -1471824509 -268182326 1702735228 1915947960 668078838",
     ),
 }
 VERSIONS = {"wasmoon": "0.18.0", "wasmtime": "50.0.0", "wasm-tools": "1.263.0"}
 BASELINE_HASHES = {
     "hello": "bce5d762eee3e537918833217de9a7ac0acec198dcdf71ea02c2573f1a0f3f96",
-    "json_parse": "eeba1635cf7888ff2e58b9ee1e6c418fd1626e35e641261e580621affeccd9f2",
-    "lisp_eval": "1dea08153c8c300b20caef1790554c1a68bf7295fe8f431611eb89418910cfb4",
-    "sha256_hash": "910def0ffce15b312f523ea304f20990532c6af840dbae4a43a9cf1a94339322",
+    "json_parse": "8ab4c1b5678dda4683e5c5dde20d63ab6340d059ef817eb1448adc2528c90501",
+    "lisp_eval": "800c887ccb19dd15327272a2c87d8b593ef705e9f01bc175c1d479be3ef738ac",
+    "sha256_hash": "2a372ffa4f0a267b0fec6447d3de654e423f07dd2e4ac89570afef797d915f3c",
 }
 
 

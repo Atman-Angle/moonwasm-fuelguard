@@ -211,11 +211,11 @@ def stack_profile_and_marker(scalar):
     malformed.write_bytes(HEADER + b"\x01\x02\x01")
     run("malformed", malformed, exit_code=2, diagnostic="truncated")
 
-    # Keep hundreds of v128 values live across each recursive invocation.
-    slots = 512
-    local_types = " ".join(["v128"] * slots)
-    loads = "\n".join(f"i32.const {16 * i} v128.load local.set {i + 1}" for i in range(slots))
-    stores = "\n".join(f"i32.const {16 * i} local.get {i + 1} v128.store" for i in range(slots))
+    # S25: SIMD valtypes are refused; keep identical stack-unit pressure with i64.
+    slots = 1024
+    local_types = " ".join(["i64"] * slots)
+    loads = "\n".join(f"i32.const {8 * i} i64.load local.set {i + 1}" for i in range(slots))
+    stores = "\n".join(f"i32.const {8 * i} local.get {i + 1} i64.store" for i in range(slots))
     stress_source = stack.compile_wat("wide-frame-source", f"""(module (memory 1 1)
       (func $step (export "step") (param i32) (result i32) (local {local_types})
         local.get 0 i32.eqz if i32.const 1 return end

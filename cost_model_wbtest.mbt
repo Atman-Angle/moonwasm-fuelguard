@@ -1,17 +1,27 @@
 ///|
 test "fuel-v1 distinguishes weights, boundaries and unsupported opcodes" {
   assert_eq(fuel_v1_version, "fuel-v1")
-  guard fuel_v1_rule("v128.load") is Some(rule) else {
-    fail("missing SIMD load")
+  let rejected = [
+    "v128.load",
+    "v128.store",
+    "v128.and",
+    "v128.or",
+    "v128.any_true",
+    "i8x16.eq",
+    "i8x16.all_true",
+    "i8x16.shuffle",
+    "i16x8.splat",
+    "i16x8.eq",
+    "i16x8.sub",
+    "i16x8.le_u",
+    "i16x8.lt_u",
+    "i16x8.bitmask",
+    "i32x4.extract_lane",
+    "i64x2.extract_lane",
+  ]
+  for opcode in rejected {
+    assert_true(fuel_v1_rule(opcode) is None)
   }
-  assert_eq(rule.base, 3L)
-  assert_true(rule.boundary is Barrier)
-  assert_eq(rule.dynamic_surcharge(0U), Some(0L))
-  guard fuel_v1_rule("i64x2.extract_lane") is Some(rule) else {
-    fail("missing SIMD lane extraction")
-  }
-  assert_eq(rule.base, 2L)
-  assert_true(rule.boundary is Prefix)
   assert_true(fuel_v1_rule("v128.const") is None)
   assert_true(fuel_v1_rule("i32.atomic.load") is None)
   assert_true(fuel_v1_rule("call_ref") is None)

@@ -72,7 +72,7 @@
 - 范围：现有：policy.mbt、config.mbt、moon.mod、fixtures/hello、docs/05、06、09、12。拟新增：docs/implementation/support-matrix.md、environment-lock.md。
 - 实现：前移至少三类真实MoonBit应用负载的选择，记录来源版本、输入、构建选项及特性；逐项列出解析/验证/计费/栈/改写/双引擎覆盖；冻结production-v1允许/拒绝矩阵、完整指令类别、输入字节/函数/参数/返回值/local/嵌套上限；记录工具版本、i64/API迁移、费用/栈模型和诊断ABI；给出构建时间/内存工程预算及待测硬件字段，不能把待测值写成实测。
 - 验收：A15、A23的规格前置；每个实际fixture有特性清单；所有范围冲突有明确处理；未能核实的运行环境字段列出缺口，交给S02补齐。
-- 不做：不实施Fuel/Stack改写，不把解析器支持等同于产品支持；SIMD 已按 S01 实测与用户决策纳入观测最小子集（16 条 + v128 类型），relaxed SIMD、其余 SIMD、GC 与可变 funcref 表仍拒绝，不得继续默许扩展。
+- 不做：不实施Fuel/Stack改写，不把解析器支持等同于产品支持；SIMD 已按 S01 实测与用户决策纳入观测最小子集（16 条 + v128 类型），relaxed SIMD、其余 SIMD、GC 与可变 funcref 表仍拒绝，不得继续默许扩展。（S25 起作废：SIMD 全部拒绝）
 - 交接：`docs/evidence/S01.md`（已创建），包含实际命令、结果和产物标识；冻结结果见 [支持矩阵](implementation/support-matrix.md) 与 [环境锁定](implementation/environment-lock.md)。
 - 提示词：[prompts/S01.md](prompts/S01.md)。
 
@@ -100,7 +100,7 @@
 
 - 前置：S01；里程碑：U3。
 - 范围：拟新增：cost_model.mbt、测试专用oracle、docs/implementation/fuel-v1.md。现有：fuel_pass_wbtest.mbt。
-- 实现：为允许指令定义完整权重（含 S01 冻结的 16 条 SIMD 指令，均为静态费用，`v128.load/store` 按可能 trap 的保守边界处理）、动态a+b*n公式、canonical块边界表、块预扣语义、错误优先级和site定义；明确合法前缀合并，不默认逐load/store检查；按05冻结栈优先于深度、动态超i64报code1及间接/外部入口顺序；无规则指令拒绝；实现独立的小程序执行轨迹/手算预言机，覆盖分支、循环、调用、动态费用及溢出；模型哈希和版本稳定。
+- 实现：为允许指令定义完整权重（含 S01 冻结的 16 条 SIMD 指令，均为静态费用，`v128.load/store` 按可能 trap 的保守边界处理）、动态a+b*n公式、canonical块边界表、块预扣语义、错误优先级和site定义；明确合法前缀合并，不默认逐load/store检查；按05冻结栈优先于深度、动态超i64报code1及间接/外部入口顺序；无规则指令拒绝；实现独立的小程序执行轨迹/手算预言机，覆盖分支、循环、调用、动态费用及溢出；模型哈希和版本稳定。（S25 起费用表不含 SIMD 条目）
 - 验收：A02-A04预期值有独立依据；C>=2时C-1/C/C+1行为明确；预言机不调用生产块分析器；零成本循环被拒绝或证明不可形成。
 - 不做：不凭微基准宣称费用等于CPU时间，不复用未来生产分析器制造期望值，不实现完整Wasm解释器。
 - 交接：[S04 证据](evidence/S04.md)，包含实际命令、结果和产物标识。
@@ -151,7 +151,7 @@
 - 前置：S01, S05, S08；里程碑：U5。
 - 范围：现有：policy.mbt、codec.mbt、config.mbt、instrument_error.mbt。拟新增：有界二进制预检、支持矩阵拒绝测试。
 - 实现：实现production-v1允许表（取 [支持矩阵](implementation/support-matrix.md)）、限额（第 5 节暂定上限，边界值由 S20 压测冻结）及保留名称/重复标记检查；区分module/name二元组，明确CLI转义/拒绝策略；profile禁止项不能被allowlist放行；将大小/深度防护放在可能无界解码前，依赖缺口需修复或显式报告。
-- 验收：A11/A15/A23：四类import、歧义、禁用特性（含 relaxed SIMD 与未列入允许表的 SIMD 指令）、畸形/过深输入都有明确错误；旧兼容路径有标记；有界预检实际覆盖解码前资源风险。
+- 验收：A11/A15/A23：四类import、歧义、禁用特性（含 relaxed SIMD 与未列入允许表的 SIMD 指令）、畸形/过深输入都有明确错误；旧兼容路径有标记；有界预检实际覆盖解码前资源风险。（S25 起 A15 含全部 SIMD 指令的逐类拒绝边界）
 - 不做：不静默放宽S01矩阵，不用解码之后的检查冒充解码资源保护，不接受缺规则指令。
 - 交接：`docs/evidence/S09.md`（执行时创建），包含实际命令、结果和产物标识。
 - 提示词：[prompts/S09.md](prompts/S09.md)。
@@ -220,7 +220,7 @@
 
 - 前置：S04, S13, S15；里程碑：U8。
 - 范围：拟新增：integration/corpus、真实MoonBit fixture、对应构建与运行脚本、差异清单。
-- 实现：完成60个具名用例、20个控制流/栈边界，对 S01 已冻结的 F0–F3 四个真实产物（基线 + 数据解析/解释器递归/计算密集）做完整插桩验证，实际执行其字符串/数组 SIMD 路径；原/插桩逐引擎比较与严格子集跨引擎比较；WASI/NaN/分配失败单列；为支持矩阵中 `CONDITIONAL` 特性（memory.init/data.drop、externref table 增长、ref.null/is_null）补合成用例；制作同迭代次数长短循环体费用不同、有限计算提高预算完成、无限循环始终Fuel终止、深递归与浅调用大帧分别受控、资源增长边界demo。
+- 实现：完成60个具名用例、20个控制流/栈边界，对 S01 已冻结的 F0–F3 四个真实产物（基线 + 数据解析/解释器递归/计算密集）做完整插桩验证，实际执行其字符串/数组处理路径（S25 起负载为零 SIMD 标量实现）；原/插桩逐引擎比较与严格子集跨引擎比较；WASI/NaN/分配失败单列；为支持矩阵中 `CONDITIONAL` 特性（memory.init/data.drop、externref table 增长、ref.null/is_null）补合成用例；制作同迭代次数长短循环体费用不同、有限计算提高预算完成、无限循环始终Fuel终止、深递归与浅调用大帧分别受控、资源增长边界demo。
 - 验收：A01-A13/A15/A16/A21/A23覆盖矩阵有caseID；正常结果及受控code/site/前缀一致；0个未解决实现差异；每例输入/命令/预期可复现。
 - 不做：不把允许差异当未解释缺陷忽略，不减少支持特性来隐藏实现错误，不说无限循环加预算可完成。
 - 交接：`docs/evidence/S16.md`（执行时创建），包含实际命令、结果和产物标识。

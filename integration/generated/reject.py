@@ -43,6 +43,22 @@ def run(directory):
         ("unlisted-vector", None, "(module (func v128.const i32x4 0 0 0 0 drop))",
          "outside production-v1 allowlist"),
         ("escape-call-table", None, '(module (table (export "tbl") 1 1 funcref))', "exported table"),
+        ("simd-v128-load", None, "(module (func i32.const 0 v128.load drop))", "outside production-v1 allowlist"),
+        ("simd-v128-store", None, "(module (func i32.const 0 v128.const i32x4 0 0 0 0 v128.store))", "outside production-v1 allowlist"),
+        ("simd-v128-and", None, "(module (func v128.const i32x4 0 0 0 0 v128.const i32x4 0 0 0 0 v128.and drop))", "outside production-v1 allowlist"),
+        ("simd-v128-or", None, "(module (func v128.const i32x4 0 0 0 0 v128.const i32x4 0 0 0 0 v128.or drop))", "outside production-v1 allowlist"),
+        ("simd-v128-any-true", None, "(module (func v128.const i32x4 0 0 0 0 v128.any_true drop))", "outside production-v1 allowlist"),
+        ("simd-i8x16-eq", None, "(module (func v128.const i32x4 0 0 0 0 v128.const i32x4 0 0 0 0 i8x16.eq drop))", "outside production-v1 allowlist"),
+        ("simd-i8x16-all-true", None, "(module (func v128.const i32x4 0 0 0 0 i8x16.all_true drop))", "outside production-v1 allowlist"),
+        ("simd-i8x16-shuffle", None, "(module (func v128.const i32x4 0 0 0 0 v128.const i32x4 0 0 0 0 i8x16.shuffle 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 drop))", "outside production-v1 allowlist"),
+        ("simd-i16x8-splat", None, "(module (func i32.const 1 i16x8.splat drop))", "outside production-v1 allowlist"),
+        ("simd-i16x8-eq", None, "(module (func v128.const i32x4 0 0 0 0 v128.const i32x4 0 0 0 0 i16x8.eq drop))", "outside production-v1 allowlist"),
+        ("simd-i16x8-sub", None, "(module (func v128.const i32x4 0 0 0 0 v128.const i32x4 0 0 0 0 i16x8.sub drop))", "outside production-v1 allowlist"),
+        ("simd-i16x8-le-u", None, "(module (func v128.const i32x4 0 0 0 0 v128.const i32x4 0 0 0 0 i16x8.le_u drop))", "outside production-v1 allowlist"),
+        ("simd-i16x8-lt-u", None, "(module (func v128.const i32x4 0 0 0 0 v128.const i32x4 0 0 0 0 i16x8.lt_u drop))", "outside production-v1 allowlist"),
+        ("simd-i16x8-bitmask", None, "(module (func v128.const i32x4 0 0 0 0 i16x8.bitmask drop))", "outside production-v1 allowlist"),
+        ("simd-i32x4-extract-lane", None, "(module (func v128.const i32x4 0 0 0 0 i32x4.extract_lane 0 drop))", "outside production-v1 allowlist"),
+        ("simd-i64x2-extract-lane", None, "(module (func v128.const i32x4 0 0 0 0 i64x2.extract_lane 0 drop))", "outside production-v1 allowlist"),
     )
     outcomes = []
     for name, data, source, expected in mutations:

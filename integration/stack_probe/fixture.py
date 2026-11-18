@@ -33,14 +33,14 @@ def module(path, depth, locals_count, peak, budget=None, depth_limit=100000, lif
         return f"{reserve(cost)} call ${name} {release(cost)}"
 
     def body(name, other):
-        declarations = " ".join(f"(local $v{i} v128)" for i in range(locals_count))
+        declarations = " ".join(f"(local $v{i} i64)" for i in range(locals_count))
         initialize = " ".join(
-            f"i32.const {256 + 16 * i} v128.load local.set $v{i}"
+            f"i32.const {256 + 8 * i} i64.load local.set $v{i}"
             for i in range(locals_count)
         )
         park = " ".join(f"i32.const {64 + 4 * i} i32.load" for i in range(peak))
         sum_locals = " ".join(
-            f"local.get $v{i} i32x4.extract_lane 0 i32.add" for i in range(locals_count)
+            f"local.get $v{i} i32.wrap_i64 i32.add" for i in range(locals_count)
         )
         return f"""
           (func ${name} (type $pair) (param $n i32) (result i32 i32)
@@ -101,7 +101,8 @@ def module(path, depth, locals_count, peak, budget=None, depth_limit=100000, lif
           i32.const {depth + 1} {reserve(cost)} call $a {release(cost)}
         """
     data = r"\01\00\00\00" * peak
-    vector_data = (r"\01" + r"\00" * 15) * locals_count
+    # S25: i64 locals load 8-byte strides; each slot must read 1 for the per-local sum.
+    vector_data = (r"\01" + r"\00" * 7) * locals_count
     markers = r"stack:4\0adepth:5\0aready:2\0a"
     return f"""
       (module

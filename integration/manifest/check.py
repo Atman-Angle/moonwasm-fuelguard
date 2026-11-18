@@ -95,19 +95,21 @@ def check_appended(source, wasm, details):
 def check_table_sites():
     source = stack.compile_wat("indirect-source", """(module
       (type $sig (func (result i32)))
+      (type $mv (func (param i32) (result i32 i64)))
       (table 1 1 funcref)
       (elem (i32.const 0) $leaf)
       (func $leaf (type $sig) i32.const 42)
       (func $boot nop)
       (start $boot)
       (func (export "go") (type $sig) i32.const 0 call_indirect (type $sig))
-      (func (param v128) (result i32 i32) (local v128) i32.const 0 i32.const 1))""")
+      (func $mv_fn (type $mv) local.get 0 i64.const 7))""")
     flags = (*FLAGS[:10], "--max-table-elements", 1)
     wasm, _, doc = instrument("indirect", source, flags)
     details = doc["instrumentation"]
     features = details["features"]
     assert features["has_start"] and features["has_multi_value_signature"]
-    assert set(features["declared_value_types"]) == {"i32", "v128"}
+    # S25: SIMD valtypes are refused, so declared types never include v128.
+    assert "v128" not in set(features["declared_value_types"])
     assert features["tables"] == [{"element_type": "funcref", "fixed_size": True}]
     sites = {item["id"]: item for item in details["sites"]}
     assert sites[2] == {"id": 2, "function_index": 1, "kind": "entry"}

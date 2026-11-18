@@ -153,21 +153,7 @@ pub fn fuel_v1_rule(opcode : String) -> FuelV1Rule? {
     | "f64.convert_i64_s"
     | "f64.convert_i64_u"
     | "f32.demote_f64"
-    | "f64.promote_f32"
-    | "v128.and"
-    | "v128.or"
-    | "v128.any_true"
-    | "i8x16.eq"
-    | "i8x16.all_true"
-    | "i8x16.shuffle"
-    | "i16x8.splat"
-    | "i16x8.eq"
-    | "i16x8.sub"
-    | "i16x8.le_u"
-    | "i16x8.lt_u"
-    | "i16x8.bitmask"
-    | "i32x4.extract_lane"
-    | "i64x2.extract_lane" =>
+    | "f64.promote_f32" =>
       Some({ base: 2L, per_unit: 0L, boundary: Prefix, })
     "i32.div_s"
     | "i32.div_u"
@@ -208,8 +194,6 @@ pub fn fuel_v1_rule(opcode : String) -> FuelV1Rule? {
     | "i64.store8"
     | "i64.store16"
     | "i64.store32"
-    | "v128.load"
-    | "v128.store"
     | "table.get"
     | "table.set" => Some({ base: 3L, per_unit: 0L, boundary: Barrier, })
     "memory.size" | "table.size" =>

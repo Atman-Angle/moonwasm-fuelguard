@@ -6,6 +6,3 @@ preferred_target = "wasm"
 
 description = "Real MoonBit SHA-256 hashing workload for FuelGuard support-matrix freezing"
 
-import {
-  "moonbitlang/x@0.5.7",
-}

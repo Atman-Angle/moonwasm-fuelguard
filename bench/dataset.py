@@ -156,14 +156,15 @@ def freeze(work):
     for name, path, expected, digest in [
         ("F0-hello", "fixtures/hello/hello.wasm", "5050\n111\n190\n",
          "bce5d762eee3e537918833217de9a7ac0acec198dcdf71ea02c2573f1a0f3f96"),
-        ("F1-json", "fixtures/workloads/json_parse/json_parse.wasm", "json5 rounds=200 checksum=68600\n",
-         "eeba1635cf7888ff2e58b9ee1e6c418fd1626e35e641261e580621affeccd9f2"),
+        ("F1-json", "fixtures/workloads/json_parse/json_parse.wasm",
+         "json5 rounds=200 checksum=8928400\n",
+         "8ab4c1b5678dda4683e5c5dde20d63ab6340d059ef817eb1448adc2528c90501"),
         ("F2-lisp", "fixtures/workloads/lisp_eval/lisp_eval.wasm", "Number(2584)\nNumber(0)\n",
-         "1dea08153c8c300b20caef1790554c1a68bf7295fe8f431611eb89418910cfb4"),
+         "800c887ccb19dd15327272a2c87d8b593ef705e9f01bc175c1d479be3ef738ac"),
         ("F3-sha256", "fixtures/workloads/sha256_hash/sha256_hash.wasm",
          "sha256 rounds=32 bytes=4096 checksum=132768\n"
-         "cfd7e96b613a248f444c75aea845bd83f003dcca657dad7c72330bb827d212f6\n",
-         "910def0ffce15b312f523ea304f20990532c6af840dbae4a43a9cf1a94339322"),
+         "words=-807933589 1631200399 1145861550 -1471824509 -268182326 1702735228 1915947960 668078838\n",
+         "41716fad7e22a8700e2729cd9bfff0fd32517286fff62749f0eceb19b9beba90"),
     ]:
         if sha256(ROOT / path) != digest:
             raise ValueError(f"S01 fixture changed: {name}")
@@ -177,12 +178,12 @@ def freeze(work):
     for name, changes, expected in [
         ("json_parse", [("round < 200", "round < 233"), ("rounds=200", "rounds=233"),
                         ("'alpha'", "'delta'"), ("'gamma'", "'sigma'")],
-         "json5 rounds=233 checksum=79919\n"),
+         "json5 rounds=233 checksum=10405780\n"),
         ("lisp_eval", [("(fib 18)", "(fib 17)"), ("(count 400)", "(count 367)")],
          "Number(1597)\nNumber(0)\n"),
         ("sha256_hash", [("round < 32", "round < 43"), ("rounds=32", "rounds=43")],
          "sha256 rounds=43 bytes=4096 checksum=178407\n"
-         "cfd7e96b613a248f444c75aea845bd83f003dcca657dad7c72330bb827d212f6\n"),
+         "words=-807933589 1631200399 1145861550 -1471824509 -268182326 1702735228 1915947960 668078838\n"),
     ]:
         path = fixtures / f"holdout-{name}.wasm"
         holdout_workload(name, changes, work, path)

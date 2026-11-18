@@ -14,7 +14,7 @@ fn source_name(name : @lib.Name) -> String raise PreflightError {
 ///|
 fn check_value_type(ty : @lib.ValType) -> Unit raise PreflightError {
   match ty {
-    @lib.NumTypeValType(_) | @lib.VecTypeValType => ()
+    @lib.NumTypeValType(_) => ()
     _ =>
       if ty != @lib.ValType::externref() {
         refuse("production-v1 value type")

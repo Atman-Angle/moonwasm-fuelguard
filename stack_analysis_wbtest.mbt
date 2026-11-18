@@ -27,15 +27,35 @@ fn audit_func(
 }
 
 ///|
-test "stack audit measures typed v128 values and ignores polymorphic dead code" {
+test "stack audit rejects unpriced vector instructions and refuses SIMD valtypes" {
   let v128 = @lib.ValType::v128()
-  let body = [
+  let simd_body = [
     @lib.Instruction::block(
       @lib.BlockType::void_(),
       @lib.Expr::new([
         @lib.Instruction::local_get(@lib.LocalIdx::new(0U)),
         @lib.Instruction::local_get(@lib.LocalIdx::new(1U)),
         @lib.Instruction::v128_and(),
+        @lib.Instruction::drop(),
+      ]),
+    ),
+  ]
+  let simd_source = stack_fixture([audit_func([v128, v128], simd_body)], [])
+  assert_true(
+    finalize_stack_layout(simd_source, simd_source) is Err(StackAnalysisFailed(_)),
+  )
+}
+
+///|
+test "stack audit measures typed i64 values and ignores polymorphic dead code" {
+  let i64 = @lib.ValType::i64()
+  let body = [
+    @lib.Instruction::block(
+      @lib.BlockType::void_(),
+      @lib.Expr::new([
+        @lib.Instruction::local_get(@lib.LocalIdx::new(0U)),
+        @lib.Instruction::local_get(@lib.LocalIdx::new(1U)),
+        @lib.Instruction::i64_and(),
         @lib.Instruction::drop(),
         @lib.Instruction::br(@lib.LabelIdx::new(0U)),
         @lib.Instruction::drop(), // stack-polymorphic
@@ -52,12 +72,17 @@ test "stack audit measures typed v128 values and ignores polymorphic dead code" 
   for _ in 0..<3 {
     inner.push(@lib.Instruction::drop())
   }
-  let source = stack_fixture([audit_func([v128, v128], body)], [])
+  let source = stack_fixture([audit_func([i64, i64], body)], [])
   let audit = finalize_stack_layout(source, source).unwrap()
-  assert_eq(audit[0].final_frame.locals, 4L)
-  assert_eq(audit[0].final_frame.operands, 4L)
-  assert_eq(audit[0].actual_cost, 16L)
-  assert_eq(audit[0].shared_cost, 136L)
+  assert_eq(audit[0].final_frame.locals, 2L)
+  assert_eq(audit[0].final_frame.operands, 2L)
+  assert_eq(audit[0].actual_cost, 12L)
+}
+
+///|
+test "stack units keep the vector conservatism clause for the model" {
+  assert_eq(stack_units(@lib.ValType::v128()), 2L)
+  assert_eq(stack_units(@lib.ValType::i64()), 1L)
 }
 
 ///|

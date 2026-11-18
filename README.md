@@ -28,10 +28,11 @@ pre-call abstract stack and depth limits, growth guards, failure-only site
 reporting, and reproducible manifests. Wasmoon remains the Linux product runner;
 Wasmtime becomes a required independent test runtime. Production features are
 explicitly allowlisted; mutable/escaping funcref tables are excluded initially.
-S01 froze the allowlist against four real MoonBit artifacts, including the
-observed minimal SIMD subset (16 instructions plus `v128` values) that MoonBit's
-core string/array routines emit. Relaxed SIMD and all other SIMD instructions
-remain rejected. See the [support matrix](docs/implementation/support-matrix.md)
+S01 froze the allowlist against four real MoonBit artifacts. As of S25
+(2026-11-18), every SIMD instruction and `v128` value type is explicitly
+refused per the application scope, and the benchmark workloads were rebuilt
+with self-contained scalar implementations that contain no SIMD. See the
+[support matrix](docs/implementation/support-matrix.md)
 and [environment lock](docs/implementation/environment-lock.md).
 
 FuelGuard will implement its own MoonBit analysis, metering, stack/growth rewrites

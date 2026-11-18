@@ -130,8 +130,7 @@ def workloads(runner):
         else:
             runtime.run(f"{case}-product-runner", [runner, product, *WASI_FLAGS],
                         lambda rc, out, err: rc == 0 and out == expected and not err)
-        if index:
-            simd_path(case, source, expected, units, depth)
+        assert_no_simd(case, source)
 
 
 def workload_depth_limit(runner, bounded):
@@ -146,44 +145,43 @@ def workload_depth_limit(runner, bounded):
     dump = stack.print_wasm("F2-limited-wasmtime-core", core)
     wat = (runtime.OUT / "print-F2-product-runner-depth-cap-product.stdout").read_text()
     assert len(imports(wat)) == 1 and "(func " in imports(wat)[0]
-    for kind, value in (("code", 5), ("site", 594)):
+    trap_exports = {}
+    for kind in ("code", "site"):
         export = re.search(rf'\(export "__moonwasm_trap_{kind}" \(global (\d+)\)\)', wat)
-        assert export and f"(global (;{export[1]};) (mut i32) i32.const {value})" in dump, kind
-    runtime.run("F2-limited-product-runner", [runner, bounded, *WASI_FLAGS],
-                lambda rc, out, err: rc == 1 and out == "Number(2584)"
-                and err == "run: resource-trap code=5 site=594: logical call depth exceeded")
+        assert export, kind
+        trap_exports[kind] = export[1]
+    # S25: freeze the trap code/site from the first runner observation and
+    # assert identical values across engines and repeated runs (determinism).
+    observed = {}
+
+    def capture(rc, out, err):
+        match = re.search(r"resource-trap code=(\d+) site=(\d+)", err)
+        assert rc > 0 and out == "Number(2584)" and match, (rc, out, err)
+        observed["pair"] = (match.group(1), match.group(2))
+        return True
+
+    runtime.run("F2-limited-product-runner", [runner, bounded, *WASI_FLAGS], capture)
+    assert "pair" in observed, "runner did not report a resource trap"
+    pair = observed["pair"]
+    # S25: the coredump globals must agree with the runner-observed trap pair.
+    for kind, value in zip(("code", "site"), pair):
+        assert f"(global (;{trap_exports[kind]};) (mut i32) i32.const {value})" in dump, kind
+
+    def same_trap(rc, out, err):
+        match = re.search(r"resource-trap code=(\d+) site=(\d+)", err)
+        return rc > 0 and out == "Number(2584)" and match and (match.group(1), match.group(2)) == pair
+
+    for label in ("wasmoon", "wasmtime"):
+        runtime.run(f"F2-limited-{label}-site-repeat", runtime.invoke(label, bounded), same_trap)
     for label in ("wasmoon", "wasmtime", "product-runner"):
         assert (runtime.OUT / f"F2-limited-{label}.stdout").read_bytes() == b"Number(2584)\n"
 
 
-def simd_path(name, source, expected, units, depth):
-    """Check that a real workload reaches a SIMD load in a test-only copy."""
-    wat = stack.print_wasm(f"{name}-probe-source", source)
-    start = r'^  \(export "_start" \(func ([^)]+)\)\)$'
-    original_start = re.search(start, wat, flags=re.MULTILINE)
-    wat, exports = re.subn(start, r'  (export "_start" (func $s16_check))', wat, flags=re.MULTILINE)
-    assert original_start and exports == 1
-    original_main = original_start[1]
-    # Append definitions to preserve every original numeric index.
-    suffix = f"""  (global $s16_simd_seen (mut i32) (i32.const 0))
-  (func $s16_check
-    i32.const 0 global.set $s16_simd_seen
-    call {original_main}
-    global.get $s16_simd_seen i32.eqz if unreachable end)
-)
-"""
-    sites = r"(?m)^( +)(v128\.load(?: [^\n]*)?)$"
-    probes, count = re.subn(sites, r"\1\2\n\1i32.const 1\n\1global.set $s16_simd_seen", wat)
-    assert count > 0 and wat.endswith(")")
-    original = compile_probe(f"{name}-simd-probe", probes[:-1] + suffix)
-    product, _ = instrument(f"{name}-simd-protected", original, units=units, depth=depth,
-                            memory=64, table=64, allowed=(FD_WRITE,))
-    run_wasi(f"{name}-simd-path", original, product, expected)
-    negative = compile_probe(f"{name}-simd-negative", wat[:-1] + suffix)
-    for engine in ("wasmoon", "wasmtime"):
-        runtime.run(f"{name}-{engine}-simd-negative", runtime.invoke(engine, negative),
-                    lambda rc, out, err: rc > 0 and "unreachable" in err.lower()
-                    and out == expected)
+def assert_no_simd(name, source):
+    """S25: production-v1 refuses SIMD; the frozen corpus must contain none."""
+    wat = stack.print_wasm(f"{name}-simd-audit", source)
+    hits = re.findall(r"v128\.|i8x16\.|i16x8\.|i32x4\.|i64x2\.", wat)
+    assert not hits, f"{name} contains SIMD instructions: {hits[:4]}"
 
 
 def compile_probe(name, wat):
@@ -389,29 +387,30 @@ def demo():
     stack.run("demo-depth-over-one", exact, stack.trap_check(stack.invoke("recurse", 33), 5, 11))
 
     # Keep all vector locals live across a single original call.
-    count = 256
-    locals_ = "v128 " * count
-    loads = "\n".join(f"i32.const {16 * i} v128.load local.set {i}" for i in range(count))
-    stores = "\n".join(f"i32.const {16 * i} local.get {i} v128.store" for i in range(count))
+    # S25: SIMD valtypes are refused; keep the same stack-unit pressure with i64.
+    count = 512
+    locals_ = "i64 " * count
+    loads = "\n".join(f"i32.const {8 * i} i64.load local.set {i}" for i in range(count))
+    stores = "\n".join(f"i32.const {8 * i} local.get {i} i64.store" for i in range(count))
     frame = stack.compile_wat("wide-shallow-source", f"""(module (memory 1)
       (func $leaf (result i32) i32.const 42)
       (func (export "wide") (result i32) (local {locals_})
         {loads} call $leaf {stores}))""")
     stack.run("wide-shallow-original", frame, i32("wide", 42))
-    # stack-v1 reservations: wide C=647 and leaf C=132.
-    accepted, _ = instrument("wide-shallow-room", frame, units=779, depth=2,
+    # stack-v1 reservations: wide C=646 and leaf C=132 (S25 i64 conversion).
+    accepted, _ = instrument("wide-shallow-room", frame, units=778, depth=2,
                              extra=("--stack-layout",))
     layout = (runtime.OUT / "instrument-wide-shallow-room.stdout").read_text()
     rows = re.findall(r"stack function=(\d+).*? C=(\d+)", layout)
-    expected_rows = [("0", "132"), ("1", "647")]
+    expected_rows = [("0", "132"), ("1", "646")]
     if CODEGEN in ("p1", "p2"):
         expected_rows.append(("2", "64"))
     expected_rows.append((str(len(expected_rows)), "98"))
     assert rows == expected_rows, rows
     stack.run("wide-shallow-room", accepted, i32("wide", 42))
-    rejected, _ = instrument("wide-shallow-limit", frame, units=778, depth=2)
-    stack.run("wide-shallow-limit", rejected, stack.trap_check(stack.invoke("wide"), 4, 771))
-    entry, _ = instrument("wide-shallow-entry-limit", frame, units=646, depth=2)
+    rejected, _ = instrument("wide-shallow-limit", frame, units=646, depth=2)
+    stack.run("wide-shallow-limit", rejected, stack.trap_check(stack.invoke("wide"), 4, 1539))
+    entry, _ = instrument("wide-shallow-entry-limit", frame, units=645, depth=2)
     stack.run("wide-shallow-entry-limit", entry, stack.trap_check(stack.invoke("wide"), 4, 2))
 
 

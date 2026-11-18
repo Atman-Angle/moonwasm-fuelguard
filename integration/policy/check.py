@@ -161,8 +161,8 @@ def stack():
     source = wat("typed-stack", """(module
       (memory 1 2)
       (func (export "typed") (param i32) (result i32 i64)
-        (local v128 v128)
-        local.get 1 local.get 2 v128.and drop
+        (local i64 i64)
+        local.get 1 local.get 2 i64.and drop
         block (result i32 i64)
           i32.const 7 i64.const 9 local.get 0 br_table 0 0
           drop
@@ -170,7 +170,7 @@ def stack():
       (func (export "grow") (param i32) (result i32) local.get 0 memory.grow))""")
     output, note = instrument("typed-stack", source, "--max-memory-pages", "2", "--stack-layout")
     expected = (
-        "function=0 params=1 results=2 locals=5 operands=6 fixed=8 auxiliary=0 entry=false A=22 C=145",
+        "function=0 params=1 results=2 locals=3 operands=5 fixed=8 auxiliary=0 entry=false A=19 C=142",
         "function=1 params=1 results=1 locals=1 operands=3 fixed=8 auxiliary=17 entry=false A=31 C=137",
         "function=2 params=2 results=1 locals=3 operands=3 fixed=8 auxiliary=0 entry=false A=17 C=64",
     )
