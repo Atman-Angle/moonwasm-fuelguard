@@ -1,520 +1,110 @@
-# MoonWasm Instrument 架构设计
+# MoonWasm FuelGuard 架构设计 v3
 
-_状态：最终方案，已完成对抗审计 · 2026-11-01 · 对应需求 v2_
+状态：生产级目标设计，待实现与门禁验证。日期：2026-11-10。
+本版替代 2026-11-01 架构；不代表现有代码已符合本版。需求见 [05](05_需求定稿_MoonWasm_Instrument.md)，验收见 [09](09_验证与验收计划.md)。
 
----
+## 1. 架构边界
 
-## 1. 文档定位
+本项目实现规范由本文和 [FuelGuard高性能实现方案](12_FuelGuard高性能实现方案.md) 共同组成：本文定义架构不变式，12定义数据结构、算法和代码生成。参考项目不定义本项目默认实现，不替代自主算法或验收。
 
-本文定义 MoonWasm Instrument 首月的技术边界、模块职责、插桩语义、运行接口和验收方式，作为后续建仓与实现的直接依据。
+FuelGuard用MoonBit自行实现分析、计费、Stack/Growth、布局与报告。starshine提供解析/校验/编码，运行时提供执行；不调用wasm-instrument或Binaryen完成产品插桩。
 
-需求来源为 [05_需求定稿_MoonWasm_Instrument.md](05_需求定稿_MoonWasm_Instrument.md)。本版已确认以下范围调整：
+instrument 核心仅依赖解析/验证/编码库；cmd/instrument 负责文件与参数且保持 wasm/moonx 兼容。runner/cmd/run 仅 Linux native，拥有 wasmoon 适配。Wasmtime 驱动属于 integration，不进入核心或公开运行入口。
 
-- 不做 Windows 原生运行。
-- 不做 wasm5 验证。
-- 唯一运行宿主为 Linux/WSL 中的 wasmoon `0.18.0`。
-- 插桩核心保持宿主无关，但不为未支持宿主预留抽象。
-- 实现仓库名为 `Atman-Angle/moonwasm-fuelguard`；产品名保持 MoonWasm Instrument。
-- 因 `moonx` 只运行 wasm、wasmoon 只支持 native，CLI 拆为 wasm 的 `cmd/instrument` 与 native 的 `cmd/run`。
+当前 moon.mod 只声明 starshine 0.3.0；wasmoon 0.18.0 是待验证适配候选。实现时固定实测 MoonBit、依赖和 Wasmtime 版本及锁定信息，不将历史版本记录当成兼容证明。S01 已冻结的特性允许表、六项覆盖状态与输入上限见 [支持矩阵](implementation/support-matrix.md)，实测开发环境、PENDING 认证字段、模型/ABI 版本与迁移规则见 [环境锁定](implementation/environment-lock.md)。
 
----
-
-## 2. 目标与范围
-
-### 建设内容
-
-构建一个纯 MoonBit 的 WASM 二进制插桩库和 CLI：在构建期写入 fuel、memory/table 增长限制，输出不新增 import 的标准 WASM；运行侧只负责在 Linux/WSL 的 wasmoon 中加载、执行和解释 trap。
-
-### 首月能力
-
-| 能力 | 交付 |
-| --- | --- |
-| FuelPass | 函数入口和 Loop 体首扣费，耗尽后确定性 trap |
-| GuardPass | memory/table 增长上限和 import allowlist |
-| Pass API | 公开 Pass 接口、固定内置 pipeline、逐步校验 |
-| CLI | `instrument` 与 `run` |
-| 运行适配 | Linux/WSL wasmoon、WASI stdout、trap code 报告 |
-| 验证 | 确定性差分、控制流边界、CI demo、性能基准 |
-
-### 明确不建设
-
-- 通用 WASM 优化器、CFG、SSA、HOT 转换或分析缓存。
-- 通用索引重映射器。
-- 通用 Host 抽象、宿主插件系统或备用运行时。
-- 运行期 fuel setter、Trace、profiling、调用序列。
-- wasm-gc、component model、多 memory/table、多模块链接。
-- Windows、wasm5、浏览器、wasmtime 适配。
-- JSON 配置、UI、托管服务。
-
----
-
-## 3. 总体架构
-
-架构按“宿主无关的插桩核心”和“单一运行适配”分离。CLI 只做参数、文件和退出码，不承载插桩逻辑。
-
-_图 1：组件架构与依赖方向。插桩核心依赖 starshine，运行适配依赖 wasmoon，两者互不反向依赖。_
+## 2. 分阶段流水线
 
 ```mermaid
-flowchart TB
-    accTitle: MoonWasm Instrument Component Architecture
-    accDescr: Two command paths share a host-independent instrumentation core, while the run path uses a single wasmoon adapter on Linux or WSL.
-
-    input_wasm([输入 wasm])
-    instrument_cmd[instrument 命令]
-    run_input([待运行 wasm])
-    run_cmd[run 命令]
-    output_wasm([输出 wasm])
-
-    subgraph core["instrument 核心库"]
-        preflight["decode、validate、输入策略"]
-        pipeline["固定 Pass pipeline"]
-        fuel_pass["FuelPass"]
-        guard_pass["GuardPass"]
-        encode["最终 validate 与 encode"]
-
-        preflight --> pipeline
-        pipeline --> fuel_pass
-        fuel_pass --> guard_pass
-        guard_pass --> encode
-    end
-
-    subgraph runner["wasmoon 运行适配"]
-        execute["实例化与调用 export"]
-        diagnose["trap 诊断与退出码"]
-
-        execute --> diagnose
-    end
-
-    starshine["starshine 0.3.0"]
-
-    input_wasm --> instrument_cmd
-    instrument_cmd --> preflight
-    encode --> output_wasm
-    run_input --> run_cmd
-    run_cmd --> execute
-    starshine -.-> preflight
-    starshine -.-> encode
+flowchart TD
+  A[Decode + Validate + Policy] --> B[Analyze original module]
+  B --> C[Shared semantic plan + frozen candidate structure]
+  C --> D[FuelRewrite + Validate]
+  D --> E[GrowthRewrite + Validate]
+  E --> F[Stack final-cost analysis and rewrite + Validate]
+  F --> G[Final invariant audit + Validate + Encode]
+  G --> H[Validate encoded bytes independently in CI]
+  G --> I[Wasm + manifest + site map]
 ```
 
-### 模块职责
-
-| 模块 | 职责 | 依赖 |
-| --- | --- | --- |
-| `instrument` | Pass API、pipeline、输入策略、FuelPass、GuardPass | starshine |
-| `runner` | 实例化、WASI、调用 export、trap 诊断 | wasmoon |
-| `cmd/instrument` | wasm 兼容的参数解析、文件读写、摘要、退出码 | `instrument` |
-| `cmd/run` | Linux native 的参数解析、运行和退出码 | `instrument`、`runner` |
-| `tests` | 单元测试、差分语料、CI demo、基准 | 以上模块 |
-
-依赖方向固定为 `cmd/instrument → instrument`、`cmd/run → runner → instrument`、`instrument → starshine`、`runner → wasmoon`。核心库不得依赖 wasmoon。
+旧 Fuel→Guard 顺序升级为显式 Fuel→Growth→Stack。Stack 最后处理，确保 local、helper 与包装开销计入预算。费用分析只针对原始指令；生成节点带来源标记，防止二次计费。每次修改完整 Module 后验证，编码前再验证；编码后字节在独立验证器及两个引擎中验收。
 
-`cmd/instrument` 可经 moonx 分发；`cmd/run` 只构建为 Linux native。两者共享核心，不共享宿主依赖。
+计划分为三个不可变阶段对象：共享 SemanticPlan 保存支持特性、原始函数映射、canonical 计费块、动态操作、site、费用及统一栈模型；每候选 InstrumentPlan 保存确定的追加类型/函数/global/local、签名、索引、模板及包装结构；最终 StackLayout 保存实际成本上界与核验结果。Fuel/Growth 生成前冻结候选结构，Stack 阶段仅计算和填入常量，不再改变数量、签名或引用布局。需要改变结构时显式重新规划，不原地修补旧计划或无限迭代成本。Pass 不借可变实例传递隐式状态。原始 AST 数组不得原地修改。
 
----
+已有函数/global/type 的数值索引保持稳定；允许追加项目，允许有计划地改写 export/start/element 的目标引用。所有引用改写有清单和独立完整性测试。生产 pipeline 拒绝未知第三方变换，实验性 Pass API 单独标识。
 
-## 4. Pass pipeline
+## 3. 高性能 Fuel 实现
 
-### 执行顺序
+### 计费块分析
 
-内置顺序固定为：
+使用结构化控制流和显式工作栈遍历，建立必要的控制流边界，不引入通用 SSA。标量指令按冻结权重求和。分支目标、循环回边、条件分支、调用、动态操作和可观察副作用采用保守分割。不得把循环费用外提、把条件分支费用计入未执行分支，或跨可能 trap 的边界任意搬移扣费。
 
-```text
-decode
-→ validate + 输入策略检查
-→ FuelPass
-→ validate
-→ GuardPass
-→ validate
-→ encode 前 validate
-→ encode
-```
+费用模型定义 canonical site 与预扣顺序；优化版本不得改变预算耗尽位置或输出前缀。跨块合并只有在证明对全部预算保持该契约时才能启用；否则属于新模型版本。先测内联与 helper 布局，避免以改变语义换取速度。
 
-每个 pass 的输入和输出都是完整 `Module`。pipeline 在每个 pass 后立即调用 starshine 的 `validate_module`；编码前再校验一次。
+保守划分不等于单指令计费；无 trap、无可观察副作用的必经前缀可与末尾边界指令合并。边界表在费用模型中精确定义并冻结，P0/P1/P2 只改变生成布局，共用同一计费计划，不默认增加 load/store 或 helper 处的检查。
 
-### Pass 契约
+### 扣费代码生成
 
-公开 Pass 的语义接口为：
+首个候选P0采用块入口内联：读取一次fuel并与已检查成本比较；不足时在内联失败分支写code/site并unreachable；足够时减法并写回一次。P0不调用额外失败helper。P1共享charge与P2静态混合布局由本项目实现并对照测试；候选新增调用一律计入栈成本，不能让错误处理先栈溢出。
 
-- 接收一个完整、已验证的 `Module`。
-- 返回新的完整 `Module` 和文本 notes。
-- 不原地修改输入。
-- 不通过可变 Pass 实例保存本次执行报告。
+不用逐条指令插入计费调用，不用生产热路径日志，不在生产中同时运行两套计费器。静态成本为零的节点允许存在，但所有无限执行环必须经过正成本计费点，分析和反例测试共同验证。
 
-notes 仅用于插桩数量、allowlist warning 等 CLI 摘要，不引入通用诊断对象、配置字典或事件系统。
+Fuel 使用 i64；动态成本 a+b*n 先检查范围再乘加，n 由 unsigned 操作数拓宽；拒绝无费用规则的操作。动态参数用追加 local 保存一次，保持原始求值与操作数顺序。块费用累加在构建期也检查溢出。
 
-第三方 pass 只能通过库 API 插入，不提供 CLI 动态注册。任何 pass 失败、返回非法模块或校验失败，pipeline 立即中止。第三方 pass 新增 import 或改变既有函数/global/type 索引不在首月保证范围内，文档只把它列为扩展点。
+### 优化选择
 
-starshine 的 encode 会 canonicalize，输出不要求与输入 byte-identical。验收判断以 validate 和语义一致为准，不比较未改区域的字节位置。
+比较本项目P0纯内联、P1共享helper、P2静态混合策略，具体数据结构和选择流程见12。production 输出采用跨认证引擎表现最稳的确定性策略，禁止运行时自适应造成产物不可复现。不假设内联总是最快。有限候选布局计入优化搜索；每个候选先过语义测试再跑性能。
 
-_图 2：插桩流水线与失败边界。写出文件只发生在最终校验和编码成功之后。_
+## 4. Growth 与导入策略
 
-```mermaid
-sequenceDiagram
-    accTitle: Instrumentation Pipeline Sequence
-    accDescr: The CLI decodes the module, runs FuelPass and GuardPass in a fixed order, validates after every pass, and writes output only after final validation and encoding succeed.
+输入策略首先检查 import、资源类型/初始容量和生产特性清单。allowlist 内部保存 module/name 二元组；CLI 的点号写法遇到歧义必须拒绝或提供明确转义，不允许字符串拼接碰撞。
 
-    participant C as CLI
-    participant P as Pipeline
-    participant F as FuelPass
-    participant G as GuardPass
-    participant S as Starshine
+memory/table grow 优先共享本地 helper，保持引用类型和原始参数顺序。按 unsigned delta 检查 current>limit 或 delta>limit-current；失败 code 2/3。通过资源检查后收动态费用，再调用原 grow，底层返回 -1 不退费。memory.copy/fill/init、table copy/fill/init 等只有在支持清单允许且动态计费完整时可接受。
 
-    C->>S: decode 输入 wasm
-    S-->>C: Module
-    C->>P: 执行 instrument
-    P->>P: validate 与输入策略
+production-v1 的 funcref table 固定、内部、不导入导出，只允许静态受控引用；拒绝运行期变更和逃逸，避免间接调用绕开栈包装。externref table 不参与调用目标解析，可按受测指令集增长。可变 funcref table 支持是后续设计，不得静默接受。
 
-    alt 输入不合法
-        P-->>C: 明确错误
-    else 输入合法
-        P->>F: apply
-        F-->>P: Module 与 notes
-        P->>S: validate Fuel 输出
+## 5. Stack 实现与关键风险
 
-        alt Fuel 输出非法
-            S-->>P: ValidationError
-            P-->>C: 中止且不写文件
-        else Fuel 输出合法
-            P->>G: apply
-            G-->>P: Module 与 notes
-            P->>S: validate Guard 输出
+分析每个函数的 typed operand stack 峰值、参数/local 数和固定帧成本；处理 unreachable 的栈多态与 multi-value 分支。v128 local 与 v128 操作数栈值按 16 字节保守计入，不得按 i32 等价估算；真实 MoonBit 负载已实测含 v128 签名与数十个 v128 local。采用经过独立样例验证的保守上界，不能靠扫描 push/pop 猜测。原函数加上已生成 Fuel/Growth 代码后重新分析；栈插桩自身增加的 local、wrapper 和冷失败路径通过模板上界纳入最终费用。
 
-            alt Guard 输出非法
-                S-->>P: ValidationError
-                P-->>C: 中止且不写文件
-            else Guard 输出合法
-                P->>S: 最终 validate
-                P->>S: encode
-                S-->>P: wasm bytes
-                P-->>C: bytes 与 notes
-            end
-        end
-    end
-```
+区分统一预算成本 C(f) 与布局实际成本上界 A(layout,f)。C 由版本化模板族定义，与默认布局选择无关；每候选在构建期证明 A <= C，运行期仅使用 C 常量。按同时活跃关系合成成本：顺序/互斥辅助路径取最大值，嵌套辅助链、挂起 caller 与 callee 相加。跨原函数调用仍存活的间接 wrapper 不得作为已结束的临时开销丢弃，其成本归属须在计划中唯一标识。
 
-### 输入策略
+原始直接 call 前预留被调函数成本并检查深度，正常返回后释放。所有返回值在栈上保持，计数操作必须栈平衡。export、start 和 element 指向追加 wrapper；wrapper 在进入原始函数前检查，直接调用原函数时不重复套 wrapper。外部入口 wrapper 的自身帧和每层间接 wrapper 都计入保守开销及引擎余量。禁止单靠被调函数入口检查，因为原生帧可能已分配。
 
-在 FuelPass 前统一拒绝：
+上述预算检查对应原始逻辑调用；已被统一成本覆盖的生成 helper/wrapper 不另加用户深度或现场预算检查。helper 的额外物理调用开销仍按布局计入 A 和性能测量。进入间接 wrapper 前的临时余量由调用者已预留范围覆盖；最外 export/start wrapper 的自身入口由受测引擎入口余量覆盖，不能靠进入 wrapper 后扣计数证明其入口安全。错误顺序以需求 05 为准。
 
-- wasm-gc、component model、多模块输入。
-- 多个 memory 或 table。
-- 无法 decode 或无法通过初始 validate 的模块。
-- 预算、内存上限、表上限或 allowlist 参数非法。
-- 导出名称 `__moonwasm_trap_code` 已存在。
+模板结构应先固定再计算成本；若选择了不同 helper/内联策略，重新建立候选结构计划并验证，禁止无限迭代估计。对所有包装函数和生成 helper 进行覆盖审计，检查诊断冷路径也有余量。
 
-输入策略与具体 Pass 分离，避免 FuelPass 和 GuardPass 重复实现同一拒绝逻辑。
+抽象预算不是原生字节保证。认证记录引擎版本、原生栈配置、线程栈及最坏大帧/递归探针；未测范围拒绝标为生产支持。host import 的栈使用/重入不受模块计数覆盖，runner 禁止重入，其他宿主必须遵守契约。
 
----
+原生栈认证需给出受管代码和生成模板的保守映射依据，冻结参数/返回值/local/嵌套规模及入口余量；测试用于反证和验证上界。无法建立依据的输入或配置不进入生产范围。宿主内部栈、I/O 和墙钟仍由宿主负责。
 
-## 5. FuelPass
+trap 后不执行减计数逻辑；runner 读取可用诊断后销毁 Store/instance。正常返回后的再次 export 调用可以保留 Fuel 累计预算，但栈计数必须回到入口基线。start trap 若拿不到实例，输出诊断不可用，不能伪造 code。
 
-### 运行期状态
+## 6. 诊断、文件与兼容性
 
-FuelPass 追加两个内部 mutable global：
+内部 fuel、stack、depth global 不导出；诊断导出保持旧 __moonwasm_trap_code，新增 site ID 并标记 ABI 版本。成功路径不逐点写 site；失败时写入。code 0..5 定义见需求，未知值为诊断错误。诊断是可信宿主协议，不是不可篡改证明。
 
-| 状态 | 类型 | 初始值 | 是否导出 |
-| --- | --- | --- | --- |
-| fuel | `i32` | 配置预算 | 否 |
-| trap code | `i32` | `0` | 是，名称固定为 `__moonwasm_trap_code` |
+manifest 包含输入/输出 SHA-256、工具/费用模型/栈模型/ABI/profile/codegen 版本、配置、追加项目、site 映射、特性清单。静态 manifest 不写“测试通过”；测试结果单独引用输出哈希。custom section 可存模型标记，最终产物哈希放 sidecar，避免自引用。重复插桩明确拒绝。
 
-fuel 是**实例生命周期预算**。同一实例多次调用 export 时预算累计消耗，不会在每次调用前自动恢复。需要独立预算的测试必须创建新实例。
+CLI 在成功编码后写同目录临时文件，完成校验再发布；默认拒绝覆盖现有目标。多文件提交以最后写入的 manifest 为完成标记，消费者验证哈希；中途失败不得留下可被识别为完整交付的组合。报告路径冲突、输入等于输出、权限失败、磁盘满均有测试。不同文件之间不声称存在文件系统原子事务。
 
-采用需求允许的 exported global 方案：它使 Guard 能通过固定 export 找到诊断状态，不引入额外 pipeline context 或 getter 函数。
+现有 CLI/API 属粗粒度原型；新 i64 配置、默认 import 策略、pass 顺序及诊断 ABI 属不兼容变化，发布新 minor 版本并提供迁移说明。旧产物仍按其模型版本解释，不能标注为 fuel-v1。
 
-“只读诊断”是宿主使用契约。标准 WASM 中 exported mutable global 技术上可被宿主写入，本项目不把它当作安全边界，也不承诺宿主不可篡改。
+## 7. 性能与生产发布
 
-### 扣费语义
+主要指标是相同配置下原模块对完整保护模块的业务生命周期时间比、适用负载的热调用时间比、尾延迟和体积。生命周期覆盖实例化（包含 core start section 的用户执行）及显式业务入口；不得用空导出调用替代 start 中的计算。热调用不含实例化，用于相应负载及归因。两个窗口分别执行 09 的性能门槛，不能混合抵消。Fuel-only、解析、分析、各次 validate、编码、引擎编译及端到端成本另报。
 
-- 预算必须大于 0 且不超过 `i32` 上限。
-- 只对输入模块已有的已定义函数扣费。
-- 每个已定义函数入口扣 1 单位。
-- 每个 Loop 体开始扣 1 单位，包括首次进入和每次 continue。
-- 导入函数没有函数体，不扣费。
-- 宿主 import 的副作用和执行时间不计入 fuel。
-- 先减 1，再检查剩余是否小于 0。
-- 不足时先写 trap code `1`，再执行 `unreachable`。
-- FuelPass 追加的 global 不扣费。
-- GuardPass 随后追加的 helper 不扣 fuel。
+P0/P1/P2 的参数、选择规则和默认布局在调优集上冻结，最终独立验收集只作达标确认；可报告其他候选对照数据，但不得据此更换默认后继续宣称独立验证。失败后如需重新调优，保留旧结果，另建独立确认集。
 
-_图 3：单次 fuel 扣费路径。正常路径一次读取、一次写回 fuel global。_
+[09](09_验证与验收计划.md) 定义硬性发布预算。持续缓存仅缓存不可变静态分析，键包含输入哈希、工具版本、配置与模型；不共享运行期预算或实例。首版先用线性重建、预分配和避免 AST 往返，不提前引入磁盘缓存或复杂优化。
 
-```mermaid
-flowchart TB
-    accTitle: Fuel Charge Decision Path
-    accDescr: Each function entry and loop-body start decrements fuel once, traps with code one when the remaining budget becomes negative, and otherwise continues execution unchanged.
+## 8. 依据与限制
 
-    site([函数入口或 Loop 体首]) --> charge["fuel 减 1 并写回"]
-    charge --> negative{"剩余值小于 0?"}
-    negative -->|否| continue_node([继续执行])
-    negative -->|是| write_code["写入 trap code 1"]
-    write_code --> trap_node([unreachable])
-```
+- [wasm-instrument 计费实现](https://github.com/paritytech/wasm-instrument/blob/master/src/gas_metering/mod.rs)：计费块、预扣及动态费用的参考。
+- [wasm-instrument 栈限制](https://github.com/paritytech/wasm-instrument/blob/master/src/stack_limiter/mod.rs)：调用前检查、wrapper 和 trap 后计数失配风险。
+- [Wasmtime 中断语义](https://docs.wasmtime.dev/examples-interrupting-wasm.html)：Fuel 与 epoch 的确定性区别。
 
-### 热路径实现
+以上是设计参考，不是本项目实现证据，也不直接复制代码。引用上游具体实现时应在实现任务中固定 commit。S01 已用四个真实产物核实输入特性（单 memory、内部固定 funcref table + call_indirect、bulk memory copy/fill、真实 start section、WASI 函数 import、16 条 SIMD 指令与 v128 类型），解析与独立验证均通过。仍未验证的最大风险：栈模板与 v128 成本上界的完整性、Linux 认证环境可用性、两个引擎上的完整保护开销。
 
-扣费指令直接内联到每个扣费点，不调用 charge helper。每个已定义函数末尾追加一个 `i32` local，供该函数所有扣费点复用。
-
-正常扣费路径只包含：
-
-- 一次 fuel global 读取；
-- 一次 fuel global 写回；
-- 一次负数分支；
-- 无额外函数调用。
-
-追加 local 位于已有 local 声明之后，不改变参数和旧 local 索引。trap 分支额外写一次 trap code global，该成本只发生在终止路径。
-
-内联是首版减少正常路径调用的选择，不预设它在所有引擎上必然快于 helper。若固定基准超过 3x 软目标，再做共享 charge helper 对照实验，不提前维护两套实现。
-
-### 复杂度
-
-- 只遍历一次指令树。
-- 指令数线性复杂度。
-- 预分配并重建输出数组，避免反复拼接。
-- 不做 FuelPass 内部的 decode/encode 往返。
-
----
-
-## 6. GuardPass
-
-### 增长保护
-
-memory 和 table 各使用一个末尾追加的本地 helper。原始 grow 指令改写为 helper 调用：
-
-- memory helper 接收 delta，返回 `i32`。
-- table helper 同时接收原始初始化引用和 delta，返回 `i32`。
-- table helper 的操作数顺序与原始 `table.grow` 一致。
-- table helper 的引用参数类型必须匹配目标 table 的元素类型。
-
-若函数类型 section 中没有完全匹配的签名，GuardPass 追加一个新 type；已有 type 索引不变。
-
-未配置某项上限时不生成对应 helper，也不改写该指令。
-
-### 溢出安全判断
-
-不直接计算 `current + delta`，而使用以下顺序：
-
-1. `delta < 0`：失败。
-2. `current > max`：失败。
-3. `delta > max - current`：失败。
-4. 通过则调用原始 grow。
-
-第二项同时覆盖宿主已从外部扩大 memory/table 的情况，并保证后续减法不会下溢。Guard 仍不是安全隔离，不限制宿主 import、已分配内存内的访问或未被插桩的代码。
-
-_图 4：memory/table 增长保护。失败路径分别写入 trap code 2 或 3。_
-
-```mermaid
-flowchart TB
-    accTitle: Memory and Table Grow Guard
-    accDescr: Both grow helpers reject negative deltas and growth beyond the configured limit before delegating to the original instruction.
-
-    grow([遇到 memory.grow 或 table.grow]) --> negative{"delta 为负?"}
-    negative -->|是| fail_path["写 trap code 2 或 3"]
-    negative -->|否| current_over{"current 超过 max?"}
-    current_over -->|是| fail_path
-    current_over -->|否| remaining{"delta 超过剩余额度?"}
-    remaining -->|是| fail_path
-    remaining -->|否| original_grow["执行原始 grow"]
-    original_grow --> result([保留原始返回语义])
-    fail_path --> guard_trap([unreachable])
-```
-
-### 语义边界
-
-- 上限内的 grow 保留原始行为，包括底层失败返回 `-1`。
-- 超限时不再返回 `-1`，而是确定性 trap。
-- 初始 memory 页数或初始 table 元素数超过配置上限时，在插桩阶段拒绝。
-- 不修改 memory/table 的声明上限。
-- 不新增 import。
-
-### Import allowlist
-
-- 覆盖 func、memory、table、global 四类 import。
-- 精确匹配 `module.name`，不支持通配符。
-- 未提供 allowlist 时不过滤。
-- 未使用的 allowlist 项按参数顺序产生 warning。
-- 非 allowlist import 在改写前拒绝。
-
----
-
-## 7. Trap 与运行适配
-
-### Trap code
-
-| code | 含义 |
-| --- | --- |
-| `0` | 无 fuel/guard trap；运行时按模块自身 trap 报告 |
-| `1` | fuel 耗尽 |
-| `2` | memory 增长超限 |
-| `3` | table 增长超限 |
-
-`run` 在 trap 后读取 `__moonwasm_trap_code`。若导出缺失，按模块自身 trap 报告；若取值未知，报告无效诊断，不映射为成功。
-
-### wasmoon runner
-
-Runner 是唯一宿主适配层：
-
-- 固定 wasmoon `0.18.0`。
-- 只支持 Linux/WSL。
-- 注册 WASI 并继承 stdout。
-- 默认调用 `_start`。
-- `--invoke` 只接受无参导出函数。
-- 每次 `run` 创建新实例。
-- 捕获结构化 `Trap`、`TimedOut` 和 `Cancelled`。
-- 正常完成时输出结果并退出 `0`。
-- 执行 trap 时解释 trap code 并退出 `1`。
-- 参数、输入、校验、插桩或宿主配置错误时退出 `2`。
-
-_图 5：运行与 trap 诊断。trap 后实例仍可读取诊断导出。_
-
-```mermaid
-sequenceDiagram
-    accTitle: Wasmoon Run and Trap Diagnosis
-    accDescr: The runner creates one wasmoon instance with WASI, invokes the selected export, and reads the diagnostic global after a trap to report a stable reason and exit code.
-
-    participant C as CLI
-    participant R as Runner
-    participant W as Wasmoon
-    participant M as 模块实例
-
-    C->>R: run 与 invoke
-    R->>W: 创建实例并注册 WASI
-    W->>M: 实例化
-    R->>M: 调用 _start 或 export
-
-    alt 正常完成
-        M-->>R: 返回值与 stdout
-        R-->>C: 退出码 0
-    else 执行 Trap
-        M-->>R: Trap
-        R->>M: 读取诊断 global
-        M-->>R: code 0 到 3
-        R-->>C: 解释原因并退出码 1
-    else Host 或输入错误
-        R-->>C: 明确错误并退出码 2
-    end
-```
-
-不定义通用 Host trait。新增宿主需要重做需求评审，而不是通过配置开关接入。
-
----
-
-## 8. CLI 契约
-
-### instrument
-
-```text
-moonx Atman-Angle/moonwasm-fuelguard/cmd/instrument <in.wasm> -o <out.wasm> \
-  --fuel <N> \
-  [--max-memory-pages <N>] \
-  [--max-table-elements <N>] \
-  [--allow-import <module.name>]...
-```
-
-行为：
-
-1. 解析参数并做范围检查。
-2. decode 输入并执行输入策略。
-3. 按 FuelPass、GuardPass 顺序执行。
-4. 每个 pass 后 validate。
-5. 最终 validate 后 encode。
-6. 成功后才写出输出文件。
-
-成功摘要包含预算、上限、allowlist、函数数、循环数和 pass 顺序。任一阶段失败均以非零码退出，不留下半成品。
-
-### run
-
-```text
-moon run cmd/run --target native -- <in.wasm>
-moon run cmd/run --target native -- <in.wasm> --invoke <export>
-```
-
-正常完成输出结果并退出 `0`；trap 输出 code、原因和退出码 `1`；输入或宿主错误退出 `2`。
-
----
-
-## 9. 性能与验证
-
-### 性能和体积
-
-运行时开销主要来自燃料扣费和 Guard helper。首版策略是：
-
-- 扣费点内联，正常路径无函数调用。
-- Guard 只在 grow 冷路径增加一次 helper 调用。
-- 插桩时间保持指令数线性。
-- 不引入 CFG、SSA、HOT lift/lower 或分析缓存。
-
-固定三个 fuel-only 基准：函数调用密集、循环密集、调用/循环混合。测量条件：
-
-- 原模块与插桩模块使用相同 wasmoon 配置。
-- fuel 足够，测量期间不 trap。
-- 排除编译时间，每个样本使用新实例。
-- 预热 2 次，取 7 次测量中位数。
-- 同时记录 `.wasm` 字节数变化。
-
-运行时间比和代码体积变化写入 README 与验收报告。`≤3x` 是软目标；超过时不阻塞交付，但必须解释根因并先尝试共享 charge helper。
-
-### 正确性矩阵
-
-| 类别 | 用例 |
-| --- | --- |
-| Fuel 边界 | 精确预算、差 1 耗尽、充足预算、预算为 0 被拒绝、超过 i32 上限被拒绝 |
-| 控制流 | 嵌套循环、首次进入、continue、提前跳出、`br_if`、`br_table`、`call_indirect` |
-| 索引 | imported function/global、已有参数和 local、已有 type 和 export |
-| Guard | 负 delta、零增长、恰好上限、超过上限、初始超限、底层返回 `-1` |
-| Table | 初始化引用保持不变、引用类型正确、操作数顺序正确 |
-| Import | 四类 import allowlist、精确匹配、未使用 warning |
-| 拒绝路径 | GC、component、多 memory/table、非法模块、导出名称冲突 |
-| Pipeline | 第三方 pass 输出非法模块时被拒绝、失败时不写文件 |
-| 差分 | 至少 30 个确定性用例、10 个控制流边界、0 个未解释差异 |
-
-差分比较 stdout、返回值、正常 trap 和 fuel trap code。fuel 中途 trap 时只比较 trap code 与确定性输出前缀。WASI clock、random、network、env 等非确定输入不进入差分语料。
-
-### 主场景验收
-
-真实 MoonBit `--target wasm` 模块可在 Linux/WSL 的 wasmoon 中运行；正常输入结果与原始模块一致；死循环在固定 fuel 点触发 code `1`；失控内存增长触发 code `2`；CI 以非零码失败并可复现。
-
----
-
-## 10. 前提、风险与决策
-
-### 依赖与前提
-
-| 项 | 约束 |
-| --- | --- |
-| 仓库 | `Atman-Angle/moonwasm-fuelguard` |
-| MoonBit | 已安装，实测版本 `0.1.20261016` |
-| starshine | 固定 `0.3.0` |
-| wasmoon | 固定 `0.18.0`，仅 Linux/WSL |
-| 运行环境 | 当前本机只有 `docker-desktop` WSL 分发，验收环境待准备 |
-| 凭据 | 无 API key、第三方账号或在线服务 |
-
-### 主要风险
-
-最脆弱的假设是 **Linux/WSL 中的 wasmoon 能端到端运行真实 MoonBit WASI 模块**。如果该假设不成立，`run` 和 CI demo 会被阻塞，但 Fuel/Guard、Pass API、validate/encode 和核心差分不受影响。
-
-不采用 HOT pipeline，因为其 pass 分派以内置静态表为主，不适合接入自定义 Pass[^1]。不照搬成熟 metering 的复杂度，但保留“单一 fuel 状态”和“本地 helper 不新增 import”的机制[^2]；Guard 的参数前置判断参考 grow 指令包装思路，不引入其全内存跟踪能力[^3]。
-
-### 关键决策
-
-| 决策 | 选择 | 主要理由 | 拒绝的替代 |
-| --- | --- | --- | --- |
-| AST 使用方式 | 直接遍历 starshine 原始 AST | 规则少、线性、无需 lift/lower | HOT pipeline、CFG、SSA |
-| 扣费实现 | 扣费点内联 | 正常路径无函数调用 | 每点 helper、按块计费 |
-| 诊断导出 | exported mutable global | Guard 可直接定位，最少状态传递 | getter 函数、pipeline context |
-| Grow guard | 共享本地 helper | 冷路径调用成本可接受、减少代码膨胀 | 每点内联 guard |
-| Pass 组合 | 固定 Fuel→Guard | 语义依赖明确、校验边界清晰 | 动态插件注册 |
-| 运行宿主 | 单一 wasmoon runner | 符合已确认范围 | Host 抽象、wasm5、Windows 原生 |
-
-### 参考
-
-- [MoonWasm Instrument 需求定稿 v2](05_需求定稿_MoonWasm_Instrument.md)
-- [wasmoon 0.18.0](https://github.com/Milky2018/wasmoon)
-- [starshine v0.3.0](https://github.com/jtenner/starshine-mb/tree/v0.3.0)
-- [paritytech/wasm-instrument gas metering](https://github.com/paritytech/wasm-instrument/tree/master/src/gas_metering)
-- [Binaryen InstrumentMemory](https://github.com/WebAssembly/binaryen/blob/main/src/passes/InstrumentMemory.cpp)
-
-[^1]: starshine. "Pass manager and HOT pipeline." v0.3.0. https://github.com/jtenner/starshine-mb/blob/v0.3.0/src/passes/pass_manager.mbt
-
-[^2]: Parity Technologies. "Gas metering backend." wasm-instrument. https://github.com/paritytech/wasm-instrument/tree/master/src/gas_metering
-
-[^3]: WebAssembly Binaryen. "InstrumentMemory pass." https://github.com/WebAssembly/binaryen/blob/main/src/passes/InstrumentMemory.cpp
+成熟项目的参考依据及不适用边界见 [10](10_成熟项目参考与性能决策.md)。插桩后优化会使原栈成本、site映射与manifest认证失效，必须重新验证；不能仅凭二进制validate通过沿用旧保证。

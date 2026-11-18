@@ -4,17 +4,28 @@ This is a [MoonBit](https://docs.moonbitlang.com) project.
 
 ## MoonWasm Instrument rules
 
-- The authoritative architecture is `docs/06_架构设计_MoonWasm_Instrument.md`.
-- Keep the instrumentation core independent from each host runtime.
-- `cmd/instrument` must remain wasm-compatible for `moonx`.
-- `cmd/run` is native Linux only and owns the wasmoon adapter.
-- Windows native, wasm5, wasm-gc, component model, and multiple memories/tables are out of scope.
-- Instrumentation must not add imports.
-- Every pass output must be validated; validate again before encoding.
-- Do not claim FuelPass, GuardPass, or runtime execution works until tests prove it.
+- The authoritative target architecture is `docs/06_架构设计_MoonWasm_Instrument.md` v3; requirements and release gates are docs 05 and 09. These specify planned production behavior, not current implementation status.
+- Implement FuelGuard analysis and P0/P1/P2 code generation in MoonBit according to docs 12. Docs 10 is reference-only; do not delegate production metering/stack/growth rewriting to wasm-instrument, Binaryen or another external backend. Declared codec/validator dependencies and independent test tools remain allowed.
+- Keep the instrumentation core independent from every host runtime. `cmd/instrument` remains wasm/moonx-compatible; `cmd/run` is Linux native and owns the wasmoon adapter.
+- Wasmtime is required as an independent test runtime, not a second product runner. Windows native, wasm5, browsers, GC, component model and multiple memories/tables are out of scope.
+- Apply the explicit production-v1 feature allowlist. Decoder acceptance is not instrumentation support; unsupported instructions and mutable/escaping funcref tables must fail explicitly.
+- Instrumentation must not add imports. Preserve existing numeric indexes; planned export/start/element target rewrites for stack wrappers require reference coverage tests.
+- The target pipeline is analysis/plan -> Fuel -> Growth -> Stack. Validate every pass output and validate again before encoding; independently validate encoded bytes in integration tests.
+- Fuel uses versioned weighted metered blocks and checked i64 dynamic costs. Never trade away charging semantics, overflow checks or validation for benchmark results.
+- Stack checks reserve shared versioned costs C before original calls; statically audit each layout's A <= C including generated locals/helpers/wrappers, without extra helper budget events. An entry-only depth counter is not a complete stack limiter. Discard instances after traps.
+- Benchmark inline/helper/hybrid candidates under identical semantics on both engines. Freeze the default using tuning data; independent acceptance data only confirms it. Measure full protection including lifecycle/start work and applicable hot calls as well as fuel-only. Release gates in docs 09 are mandatory; no unmeasured best-performance or production-ready claims.
+- Treat third-party Pass combinations as experimental. Do not silently attach production guarantees to them.
+- Do not claim Fuel v3, Stack, Growth, runtime execution or cross-runtime behavior works until tests prove it. Keep README status separate from design targets.
+- Existing coarse Fuel code is a migration baseline, not v3 completion. Model/ABI changes require versioning, migration notes and reproducible evidence.
 
 You can browse and install extra skills here:
 <https://github.com/moonbitlang/skills>
+
+## Task slices
+
+- For S01–S23, use [the task plan](docs/07_任务分片_MoonWasm_Instrument.md) for scope, dependencies, and acceptance. Consult the relevant architecture and validation sections as needed. Preserve existing work and verify prerequisites against the code and evidence.
+- Choose the implementation and checks appropriate to the slice. Record results and blockers in `docs/evidence/Sxx.md`, then update the task status. Mark a slice done only when its acceptance conditions are met.
+- Use PowerShell on Windows and run Linux checks in a confirmed Linux environment. Commits, pushes, releases, and submissions require a separate request.
 
 ## Project Structure
 

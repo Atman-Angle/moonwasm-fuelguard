@@ -1,6 +1,9 @@
 ///|
 test "instrument cli parses required options" {
-  let options = parse_args(["in.wasm", "-o", "out.wasm", "--fuel", "100000"]).unwrap()
+  let options = parse_args([
+    "in.wasm", "-o", "out.wasm", "--fuel", "100000", "--max-stack-units", "5000",
+    "--max-call-depth", "32",
+  ]).unwrap()
   assert_eq(options.input_path, "in.wasm")
   assert_eq(options.output_path, "out.wasm")
   assert_eq(options.config.fuel().budget(), 100000)
@@ -10,10 +13,20 @@ test "instrument cli parses required options" {
 }
 
 ///|
+test "instrument cli accepts the i64 fuel maximum" {
+  let options = parse_args([
+    "in.wasm", "-o", "out.wasm", "--fuel", "9223372036854775807", "--max-stack-units",
+    "5000", "--max-call-depth", "32",
+  ]).unwrap()
+  assert_eq(options.config.fuel().budget(), 9_223_372_036_854_775_807L)
+}
+
+///|
 test "instrument cli parses guard options and repeated allow-import" {
   let options = parse_args([
-    "in.wasm", "-o", "out.wasm", "--fuel", "500", "--max-memory-pages", "64", "--max-table-elements",
-    "1024", "--allow-import", "env.memory", "--allow-import", "wasi.stdout",
+    "in.wasm", "-o", "out.wasm", "--fuel", "500", "--max-stack-units", "5000", "--max-call-depth",
+    "32", "--max-memory-pages", "64", "--max-table-elements", "1024", "--allow-import",
+    "env.memory", "--allow-import", "wasi.stdout",
   ]).unwrap()
   assert_eq(options.config.guard_config().max_memory_pages(), Some(64))
   assert_eq(options.config.guard_config().max_table_elements(), Some(1024))
@@ -142,8 +155,9 @@ test "instrument cli rejects extra positional arguments" {
 ///|
 test "instrument cli description includes parsed values" {
   let options = parse_args([
-    "in.wasm", "-o", "out.wasm", "--fuel", "42", "--max-memory-pages", "8", "--allow-import",
-    "env.f", "--allow-import", "env.g",
+    "in.wasm", "-o", "out.wasm", "--fuel", "42", "--max-stack-units", "5000", "--max-call-depth",
+    "32", "--max-memory-pages", "8", "--allow-import", "env.f", "--allow-import",
+    "env.g",
   ]).unwrap()
   let text = options.describe()
   assert_true(text.contains("fuel=42"))
@@ -154,28 +168,59 @@ test "instrument cli description includes parsed values" {
 
 ///|
 test "instrument summary lists passes, notes, and output size" {
-  let options = parse_args(["in.wasm", "-o", "out.wasm", "--fuel", "10"]).unwrap()
+  let options = parse_args([
+    "in.wasm", "-o", "out.wasm", "--fuel", "10", "--profile", "fuel-growth-v1",
+  ]).unwrap()
   let summary = instrument_summary(
     options,
-    [
-      "fuel: budget=10 functions=1 loops=2", "guard: disabled (no memory, table, or import limits configured)",
-    ],
+    @core.PassResult::new(
+      "pipeline",
+      @core.decode_wasm(b"\x00asm\x01\x00\x00\x00").unwrap(),
+      stages=["FuelPass", "GrowthPass"],
+      notes=["fuel: budget=10 functions=1 loops=2", "growth: helpers=0"],
+    ),
     128,
   )
-  assert_true(summary.contains("passes: FuelPass, GuardPass"))
+  assert_true(summary.contains("passes: FuelPass, GrowthPass"))
   assert_true(summary.contains("fuel: budget=10 functions=1 loops=2"))
-  assert_true(summary.contains("guard: disabled"))
+  assert_true(summary.contains("growth: helpers=0"))
   assert_true(summary.contains("output bytes: 128"))
 }
 
 ///|
-test "instrument file reports a missing input without writing output" {
+async test "instrument file reports a missing input without writing output" {
   let options = parse_args([
     "definitely-missing-moonwasm-input.wasm", "-o", "definitely-missing-moonwasm-output.wasm",
-    "--fuel", "10",
+    "--fuel", "10", "--profile", "fuel-growth-v1",
   ]).unwrap()
   match instrument_file(options) {
     Ok(_) => abort("expected a missing input error")
     Err(message) => assert_true(message.contains("failed to read input"))
   }
+}
+
+///|
+test "codegen is opt-in and refuses unknown, duplicate or incompatible choices" {
+  let args = [
+    "in.wasm", "-o", "out.wasm", "--fuel", "10", "--max-stack-units", "5000", "--max-call-depth",
+    "32",
+  ]
+  assert_true(parse_args(args).unwrap().config.codegen() is @core.P0)
+  assert_true(
+    parse_args(args + ["--codegen", "p1"]).unwrap().config.codegen() is @core.P1,
+  )
+  assert_true(
+    parse_args(args + ["--codegen", "p2"]).unwrap().config.codegen() is @core.P2,
+  )
+  assert_true(parse_args(args + ["--codegen", "p3"]) is Err(_))
+  assert_true(
+    parse_args(args + ["--profile", "fuel-growth-v1", "--codegen", "p2"])
+    is Err(_),
+  )
+  assert_true(
+    parse_args(args + ["--codegen", "p0", "--codegen", "p1"]) is Err(_),
+  )
+  assert_true(
+    parse_args(args + ["--profile", "legacy", "--codegen", "p1"]) is Err(_),
+  )
 }

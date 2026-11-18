@@ -1,16 +1,16 @@
 ///|
-const MAX_FUEL : Int32 = 2_147_483_647
+const MAX_FUEL : Int64 = 9_223_372_036_854_775_807L
 
 ///|
 const MAX_MEMORY_PAGES : Int32 = 65_536
 
 ///|
 pub struct FuelConfig {
-  budget : Int32
+  budget : Int64
 }
 
 ///|
-pub fn FuelConfig::new(budget : Int32) -> Result[Self, InstrumentError] {
+pub fn FuelConfig::new(budget : Int64) -> Result[Self, InstrumentError] {
   if budget <= 0 || budget > MAX_FUEL {
     Err(InvalidFuelBudget(budget))
   } else {
@@ -19,7 +19,7 @@ pub fn FuelConfig::new(budget : Int32) -> Result[Self, InstrumentError] {
 }
 
 ///|
-pub fn FuelConfig::budget(self : Self) -> Int32 {
+pub fn FuelConfig::budget(self : Self) -> Int64 {
   self.budget
 }
 
@@ -27,7 +27,7 @@ pub fn FuelConfig::budget(self : Self) -> Int32 {
 pub struct GuardConfig {
   max_memory_pages : Int32?
   max_table_elements : Int32?
-  allowed_imports : Array[String]
+  imports : Array[(String, String)]
 }
 
 ///|
@@ -44,10 +44,25 @@ pub fn GuardConfig::new(
     None => ()
   }
   match max_table_elements {
-    Some(limit) => if limit < 0 { return Err(InvalidTableLimit(limit)) }
+    Some(limit) =>
+      if limit < 0 || limit > 65_536 {
+        return Err(InvalidTableLimit(limit))
+      }
     None => ()
   }
-  Ok({ max_memory_pages, max_table_elements, allowed_imports, })
+  let imports = []
+  for raw in allowed_imports {
+    let parts = raw.split(".").collect()
+    if parts.length() != 2 || parts[0].length() == 0 || parts[1].length() == 0 {
+      return Err(
+        UnsupportedFeature(
+          "ambiguous allow-import '\{raw}'; use exactly one dot between nonempty names",
+        ),
+      )
+    }
+    imports.push((parts[0].to_owned(), parts[1].to_owned()))
+  }
+  Ok({ max_memory_pages, max_table_elements, imports, })
 }
 
 ///|
@@ -62,21 +77,27 @@ pub fn GuardConfig::max_table_elements(self : Self) -> Int32? {
 
 ///|
 pub fn GuardConfig::allowed_imports(self : Self) -> Array[String] {
-  self.allowed_imports
+  self.imports.map(fn(pair) { "\{pair.0}.\{pair.1}" })
 }
 
 ///|
 pub struct InstrumentConfig {
   fuel : FuelConfig
   guard_config : GuardConfig
+  profile : InputProfile
+  stack : StackConfig?
+  codegen : CodegenLayout
 }
 
 ///|
 pub fn InstrumentConfig::new(
   fuel : FuelConfig,
   guard_config : GuardConfig,
+  profile~ : InputProfile = ProductionV1,
+  stack~ : StackConfig? = None,
+  codegen~ : CodegenLayout = P0,
 ) -> Self {
-  { fuel, guard_config, }
+  { fuel, guard_config, profile, stack, codegen, }
 }
 
 ///|
@@ -87,4 +108,62 @@ pub fn InstrumentConfig::fuel(self : Self) -> FuelConfig {
 ///|
 pub fn InstrumentConfig::guard_config(self : Self) -> GuardConfig {
   self.guard_config
+}
+
+///|
+pub(all) enum InputProfile {
+  ProductionV1
+  FuelGrowthV1
+  Legacy
+}
+
+///|
+pub fn InstrumentConfig::profile(self : Self) -> InputProfile {
+  self.profile
+}
+
+///|
+pub(all) enum CodegenLayout {
+  P0
+  P1
+  P2
+  P2Prefix
+}
+
+///|
+pub fn CodegenLayout::version(self : Self) -> String {
+  match self {
+    P0 => BUILTIN_CODEGEN_VERSION
+    P1 => SHARED_CODEGEN_VERSION
+    P2 => HYBRID_CODEGEN_VERSION
+    P2Prefix => PREFIX_CODEGEN_VERSION
+  }
+}
+
+///|
+pub fn InstrumentConfig::codegen(self : Self) -> CodegenLayout {
+  self.codegen
+}
+
+///|
+pub struct StackConfig {
+  max_units : Int64
+  max_depth : Int64
+}
+
+///|
+pub fn StackConfig::new(
+  max_units : Int64,
+  max_depth : Int64,
+) -> Result[StackConfig, InstrumentError] {
+  if max_units <= 0L || max_depth <= 0L {
+    Err(InvalidStackLimits(max_units, max_depth))
+  } else {
+    Ok({ max_units, max_depth, })
+  }
+}
+
+///|
+pub fn InstrumentConfig::stack_config(self : Self) -> StackConfig? {
+  self.stack
 }
