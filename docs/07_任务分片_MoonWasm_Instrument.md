@@ -1,5 +1,7 @@
 # MoonWasm FuelGuard 任务分片与执行计划 v3.2
 
+> **已归档（2026-11-20）：**本文为历史任务分片记录（evidence 链索引）；后续分片与验收以 [14 生产规格 v4](14_FuelGuard生产规格_v4.md) 为准。
+
 更新日期：2026-11-18。S01–S19 已执行，当前状态与证据见第 2 节。本版保留U0-U10里程碑含义，细分为S01-S23，另设 S24-S29 为 S20 解除阻塞专项（对应 M0-M5，诊断结论与实测依据见各片条目）；后续按S编号执行，不把旧U项当成另一个重复任务。专项推荐顺序 S24→S25→S26→S27→S28→S29→S21→S22→S23。
 
 ## 1. 基线和使用方法
@@ -35,16 +37,16 @@
 | S17 | U8 | 生成变异语料与统一验收入口 | S16 | DONE | [执行提示词](prompts/S17.md) · [验收证据](evidence/S17.md) |
 | S18 | U9 | 建立P0性能基线与冻结数据集 | S17 | DONE | [执行提示词](prompts/S18.md) · [验收证据](evidence/S18.md) |
 | S19 | U9 | 实现本项目P1共享计费候选 | S18 | DONE | [执行提示词](prompts/S19.md) · [验收证据](evidence/S19.md) |
-| S20 | U9 | 实现本项目P2静态混合候选 | S19 | BLOCKED（布局比较数据已记录为 A18 证据；解除阻塞由 S24-S29 专项承接） | [执行提示词](prompts/S20.md) · [证据](evidence/S20.md) |
+| S20 | U9 | 实现本项目P2静态混合候选 | S19 | BLOCKED（S29 正式比较无合格布局） | [执行提示词](prompts/S20.md) · [证据](evidence/S20.md) · [S29 裁决](evidence/S29.md) |
 | S21 | U9 | 独立验收冻结默认布局的完整保护性能（M5） | S29 | NOT_STARTED | [执行提示词](prompts/S21.md) · [M5 入口](prompts/M5.md) |
 | S22 | U10 | 完成迁移、包与干净环境复现 | S21 | NOT_STARTED | [执行提示词](prompts/S22.md) |
 | S23 | U10 | 独立复核并汇总验收报告 | S22 | NOT_STARTED | [执行提示词](prompts/S23.md) |
 | S24 | U9 | 固化S20证据基线与实验分支记录（M0） | S19 | NOT_STARTED | [执行提示词](prompts/M0.md) |
 | S25 | U9 | SIMD范围收敛与语料重建（M0.5） | S24 | NOT_STARTED | [执行提示词](prompts/M0.5.md) |
-| S26 | U9 | fuel-v1.2合并计费块划分与性能试点（M1） | S25 | NOT_STARTED | [执行提示词](prompts/M1.md) |
-| S27 | U9 | fuel-v1.2正确性重推导（M2） | S26 | NOT_STARTED | [执行提示词](prompts/M2.md) |
-| S28 | U9 | 体积与构建门禁收敛（M3） | S27 | NOT_STARTED | [执行提示词](prompts/M3.md) |
-| S29 | U9 | 正式布局重跑与默认冻结（M4） | S28 | NOT_STARTED | [执行提示词](prompts/M4.md) |
+| S26 | U9 | fuel-v1.2合并计费块划分与性能试点（M1） | S25 | 冻结对照 3.285× 触发停止线，后续缓存候选试点 2.090× 达到 S27 进入条件 | [执行提示词](prompts/M1.md) · [原试点](evidence/S26.md) · [缓存试点](evidence/Fuel-optimization.md) |
+| S27 | U9 | fuel-v1.2正确性重推导（M2） | S26 | DONE（双布局正确性验收通过） | [执行提示词](prompts/M2.md) · [证据](evidence/S27.md) |
+| S28 | U9 | 体积与构建门禁收敛（M3） | S27 | DONE（A19 四项 FAIL，A20 最大输入 PASS） | [执行提示词](prompts/M3.md) · [证据](evidence/S28.md) |
+| S29 | U9 | 正式布局重跑与默认冻结（M4） | S28 | BLOCKED（正式比较与补采完成，后续候选仍未通过 A19） | [执行提示词](prompts/M4.md) · [证据](evidence/S29.md) · [裁决](evidence/S29-decision.json) · [后续实验](evidence/S29-autoresearch.md) |
 
 ## 3. 执行顺序和阶段出口
 
@@ -333,20 +335,20 @@
 
 - 前置：S26；里程碑：U9。
 - 范围：integration/fuel_oracle、integration/p1/check.py、integration/corpus/check.py、integration/generated/*、integration/stack_pass、integration/pipeline、integration/runner、全部 wbtest 与具名用例。
-- 实现：独立计费预言机升到 fuel-v1.2 划分（不改权重与动态费用）；新增边界用例：span 穿越 load/store/global.set/call 的扣费与陷阱位置、预算恰在 span 内第 k 条指令处耗尽的 trap site 与 paid、span 中途原生 trap 的预扣过付、C-1/C/C+1 与 i64 上界全覆盖、动态操作（memory.copy/fill/init、grow、table 系列）仍独立站点与失败优先级、冷路径部分扣费与诊断写序、br_if 条件落穿与 loop 回边入口站点；A16 三次构建一致；10,000 个新种子生成/变异样本（新语料）双引擎执行与受控陷阱核对；具名差分 60 用例（含至少 20 控制流/栈边界）双引擎原/插桩对照；`moon check --target wasm --deny-warn`、`moon test --target wasm` 全绿，结束时 `moon info && moon fmt` 并审查 .mbti 差异；A≤C 栈审计沿用 stack-v1（无新帧、无新 local，预期不变）。
+- 实现：独立计费预言机升到 fuel-v1.2 划分（不改权重与动态费用）；新增边界用例：span 穿越 load/store/global.set/call 的扣费与陷阱位置、预算恰在 span 内第 k 条指令处耗尽的 trap site 与 paid、span 中途原生 trap 的预扣过付、C-1/C/C+1 与 i64 上界全覆盖、动态操作（memory.copy/fill/init、grow、table 系列）仍独立站点与失败优先级、冷路径部分扣费与诊断写序、br_if 条件落穿与 loop 回边入口站点；A16 三次构建一致；10,000 个新种子生成/变异样本（新语料）双引擎执行与受控陷阱核对；具名差分 60 用例（含至少 20 控制流/栈边界）双引擎原/插桩对照；`moon check --target wasm --deny-warn`、`moon test --target wasm` 全绿，结束时 `moon info && moon fmt` 并审查 .mbti 差异；A≤C 栈审计沿用 stack-v1，核对缓存布局新增的 i64 local、helper 与 wrapper 共用相同 C。
 - 验收：A02/A03/A04 边界值在 v1.2 语义下通过；A14 语料数量与覆盖不低于旧版；V1/V4 相关既有用例零未解决差异；.mbti 变化与预期一致。
 - 不做：不为凑过预言机改预言机语义；不删旧 fuel-v1 用例（保留为迁移对照）；不用"能加载"替代执行验证。
-- 交接：`docs/evidence/S27.md`（执行时创建），包含实际命令、结果和产物标识。
+- 交接：[S27 验收证据](evidence/S27.md)，包含实际命令、结果和产物标识。
 - 提示词：[prompts/M2.md](prompts/M2.md)。
 
 ### S28 体积与构建门禁收敛（M3）
 
 - 前置：S27；里程碑：U9。
 - 范围：fuel/stack/growth 代码生成序列、cmd/instrument CLI、bench 体积与构建账本。
-- 实现：在新语料上实测 F0-F3 的 A19（≥10KiB 模块体积比 ≤2x、小模块新增 ≤10KiB，sidecar 另报）与 A20（沿用 10 s 与 524,288 KiB 上限及分阶段账本）；F2（原件 86,315 B，上限 172,630 B）与 F3 为最紧格，优先核对；字节收敛顺序：热路径单 W 常量与紧凑冷路径编码 → 冷函数（仅静态特征：函数无 loop 且静态调用图不可达自任何含 loop 函数）改共享调用站点 → 栈检查序列字节精简；每步改动后重跑 A17 试点确认热路径时间无回退（允许噪声内波动，回退即撤回该步）；A20 沿既有三档分阶段构建账本重测。
+- 实现：在新语料上实测 F0-F3 的 A19（≥10KiB 模块体积比 ≤2x、小模块新增 ≤10KiB，sidecar 另报）与 A20（沿用 10 s 与 524,288 KiB 上限及分阶段账本）。优先核对 F2 与 F3，冻结清单中两者原件分别为 10,268 B 和 10,219 B。字节收敛顺序为热路径单 W 常量与紧凑冷路径编码 → 冷函数（仅静态特征：函数无 loop 且静态调用图不可达自任何含 loop 函数）改共享调用站点 → 栈检查序列字节精简。每步改动后重跑 A17 试点确认热路径时间无回退（允许噪声内波动，回退即撤回该步）。A20 沿既有三档分阶段构建账本重测。
 - 验收：四负载 A19、A20 有真实判定（PASS，或 FAIL 时记录超差字节数与已试步骤）；任何字节换时间的改动都有前后 A17 试点对照数据。
 - 不做：不删保护或跳校验换体积；不把 sidecar 并入体积统计口径；不为 A19 反向牺牲 A17。
-- 交接：`docs/evidence/S28.md`（执行时创建），包含实际命令、结果和产物标识。
+- 交接：[S28 证据](evidence/S28.md)，包含实际命令、结果和产物标识。
 - 提示词：[prompts/M3.md](prompts/M3.md)。
 
 ### S29 正式布局重跑与默认冻结（M4）
@@ -356,7 +358,7 @@
 - 实现：在冻结 Linux 环境对全部候选（P0、P1、P2、p2-prefix、fuel-v1.2 新候选）执行正式 300 样本×3 进程交错布局比较，A17/A18/A19/A20 全门禁判定，保留全部候选原始数据（禁止只报胜者）；A16/A18 正确性证据齐备后，若 performance_eligible 含合格默认，则冻结默认布局、规则、阈值、源码与模型哈希（冻结时间早于 S21），更新 07 状态表与 evidence；若仍无合格默认，保留全部数据与 FAIL 状态并停止，把"按 docs/09 第 3 节作为独立需求变更评审门槛"的决策连同完整数据交用户，期间不得改默认、不得用其他候选的通过结果替代。
 - 验收：performance_eligible 与冻结凭据完整可审计，或 BLOCKED 状态与数据链完整；A17 判定用的置信区间上界与补采规则符合 docs/09 第 8 节。
 - 不做：不静默放宽门槛；不用独立验收集反向调参或换默认；不在本片宣称 production-v1。
-- 交接：`docs/evidence/S29.md`（执行时创建，并入 S20 系列记录），包含实际命令、结果和产物标识。
+- 交接：[S29 证据](evidence/S29.md) 与 [机器裁决记录](evidence/S29-decision.json)，包含实际命令、结果和产物标识，并入 S20 系列记录。
 - 提示词：[prompts/M4.md](prompts/M4.md)。
 
 ## 5. 所有分片的共同完成要求
