@@ -126,9 +126,9 @@ fn audit_function_indexes(
     None => []
   }
   let original_defined = expected_signatures.length()
-  let fuel_helper = match fuel.prefix_failure {
-    Some(_) as failure => failure
-    None => fuel.charge_helper
+  let fuel_helper = match (fuel.join_failure, fuel.prefix_failure) {
+    (Some(_) as failure, _) | (_, Some(_) as failure) => failure
+    _ => fuel.charge_helper
   }
   if fuel_helper is Some(helper) {
     let expected = imported_functions(source) + original_defined
@@ -143,6 +143,26 @@ fn audit_function_indexes(
     if body != Some(definition) {
       return Err(
         PipelineAuditFailed("charge helper body differs from the plan"),
+      )
+    }
+    expected_signatures.push(
+      @lib.TypeIdx::new(expected_types.length().reinterpret_as_uint()),
+    )
+    expected_types.push(signature)
+  }
+  if fuel.join_shared is Some(helper) {
+    let expected = imported_functions(source) + original_defined + 1
+    if func_number(helper) != expected || fuel.join_failure is None {
+      return Err(PipelineAuditFailed("wrong shared span helper index"))
+    }
+    let (signature, definition) = join_shared_definition(fuel)
+    let body = match output.code_sec {
+      Some(@lib.CodeSec(bodies)) => bodies.get(original_defined + 1)
+      None => None
+    }
+    if body != Some(definition) {
+      return Err(
+        PipelineAuditFailed("shared span helper body differs from the plan"),
       )
     }
     expected_signatures.push(

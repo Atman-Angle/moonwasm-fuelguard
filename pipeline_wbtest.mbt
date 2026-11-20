@@ -91,7 +91,7 @@ test "reference audit rejects a valid export that bypasses its wrapper" {
   let limits = StackConfig::new(1000L, 1L).unwrap()
   let sites = plan_stack_sites(source)
   let semantic = analyze_semantic(source)
-  let fuel_plan = plan_fuel(semantic, Some(sites))
+  let fuel_plan = plan_fuel(semantic, Some(sites), source)
   let growth = plan_growth(source, semantic, None, fuel_plan).unwrap()
   let plan = plan_stack(source, sites, growth, fuel_plan).unwrap()
   let (fuel, _) = emit_fuel(

@@ -146,16 +146,23 @@ fn run_builtin(
   stage("rewrite_plan")
   let sites = config.stack_config().map(fn(_) { plan_stack_sites(source) })
   let codegen = config.codegen()
-  let fuel_plan = plan_fuel(semantic, sites, codegen~)
+  let fuel_plan = plan_fuel(semantic, sites, source, codegen~)
   let charge_helper = if fuel_plan.any(fn(plan) {
-      (plan.shared_charge || codegen is P2Prefix) &&
+      (plan.shared_charge || codegen is P2Prefix || codegen.uses_join_spans()) &&
       plan.site_end > plan.site_start
     }) {
     Some(func_index(semantic.module_index.function_count()))
   } else {
     None
   }
-  let fuel_helpers = if charge_helper is Some(_) { 1 } else { 0 }
+  let join_shared = if codegen.uses_compact_join() &&
+    fuel_plan.any(fn(plan) { plan.shared_charge }) {
+    Some(func_index(semantic.module_index.function_count() + 1))
+  } else {
+    None
+  }
+  let fuel_helpers = (if charge_helper is Some(_) { 1 } else { 0 }) +
+    (if join_shared is Some(_) { 1 } else { 0 })
   let site_count = match sites {
     Some(sites) => sites.count
     None => fuel_plan.last().map(fn(plan) { plan.site_end }).unwrap_or(0)
@@ -189,6 +196,7 @@ fn run_builtin(
       fuel_plan,
       site_count,
       charge_helper~,
+      join_shared~,
       codegen~,
       stage~,
     ) {
@@ -227,7 +235,16 @@ fn run_builtin(
   let output = if (stack_plan, config.stack_config())
     is (Some(plan), Some(limits)) {
     stage("stack_rewrite")
-    match apply_stack(growth.output(), fuel, plan, limits, stage~) {
+    match
+      apply_stack(
+        growth.output(),
+        fuel,
+        plan,
+        limits,
+        packed=codegen.uses_packed_stack(),
+        reuse_checked_bound=codegen is JoinSpanCompactV2,
+        stage~,
+      ) {
       Ok(result) => {
         stages.push(result.pass_name())
         notes.append(result.notes())

@@ -9,8 +9,14 @@ fn builtin_artifact_marker(
     Legacy => ("legacy", "")
   }
   let layout = if codegen is P0 { "" } else { "|codegen=" + codegen.version() }
+  let model = codegen.fuel_model()
+  let metering = if codegen.uses_join_spans() {
+    "join-span"
+  } else {
+    "per-instruction"
+  }
   @utf8.encode(
-    "\{name}|\{fuel_v1_version}|\{diagnostics_abi_version}|metering=per-instruction|growth=\{GROWTH_MODEL_VERSION}\{suffix}\{layout}",
+    "\{name}|\{model}|\{diagnostics_abi_version}|metering=\{metering}|growth=\{GROWTH_MODEL_VERSION}\{suffix}\{layout}",
   )
 }
 
@@ -28,7 +34,7 @@ pub fn verify_builtin_artifact(
       reader.bad("expected a core Wasm module")
     }
     let marker_name = @utf8.encode(instrument_marker)
-    if codegen is Some(P1 | P2 | P2Prefix) && !(profile is ProductionV1) {
+    if codegen is Some(layout) && !(layout is P0) && !(profile is ProductionV1) {
       raise Refused(
         UnsupportedFeature("shared or hybrid codegen requires production-v1"),
       )
@@ -40,6 +46,10 @@ pub fn verify_builtin_artifact(
           builtin_artifact_marker(profile, P1),
           builtin_artifact_marker(profile, P2),
           builtin_artifact_marker(profile, P2Prefix),
+          builtin_artifact_marker(profile, JoinSpan),
+          builtin_artifact_marker(profile, JoinSpanCached),
+          builtin_artifact_marker(profile, JoinSpanCompact),
+          builtin_artifact_marker(profile, JoinSpanCompactV2),
         ]
       _ => [builtin_artifact_marker(profile, codegen.unwrap_or(P0))]
     }

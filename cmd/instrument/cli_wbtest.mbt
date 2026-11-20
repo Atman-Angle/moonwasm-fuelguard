@@ -13,6 +13,53 @@ test "instrument cli parses required options" {
 }
 
 ///|
+test "instrument cli binds fuel-v1.2 to join-span and rejects crossed versions" {
+  let common = [
+    "in.wasm", "-o", "out.wasm", "--fuel", "10", "--max-stack-units", "5000", "--max-call-depth",
+    "32", "--cost-model",
+  ]
+  let join = common.copy()
+  join.push("fuel-v1.2")
+  assert_true(parse_args(join).unwrap().config.codegen() is @core.JoinSpan)
+  join.append(["--codegen", "p2-prefix"])
+  assert_true(parse_args(join) is Err(_))
+  let old = common.copy()
+  old.append(["fuel-v1", "--codegen", "join-span"])
+  assert_true(parse_args(old) is Err(_))
+}
+
+///|
+test "delivery span scanner rejects a shared charge with nonconstant arguments" {
+  let replay = @lib.FuncIdx::new(4U)
+  let shared = @lib.FuncIdx::new(5U)
+  let call = @lib.Instruction::call(shared)
+  let site = @lib.Instruction::i32_const(@lib.I32::new(2))
+  let profile = @lib.Instruction::i64_const(@lib.I64::new(129L))
+  let rows : Array[ArtifactJoinSpan] = []
+  artifact_join_spans(
+    [site, profile, call],
+    replay,
+    0,
+    rows,
+    true,
+    Some(shared),
+  )
+  assert_eq(rows[0].first, 2)
+  assert_eq(rows[0].length, 1)
+  let get_arg = @lib.Instruction::local_get(@lib.LocalIdx::new(0U))
+  let invalid = @lib.Instruction::i64_const(@lib.I64::new(130L))
+  for body in [[call], [site, get_arg, call], [site, invalid, call]] {
+    let rejected = try {
+      artifact_join_spans(body, replay, 0, [], true, Some(shared))
+      false
+    } catch {
+      MalformedJoinGuard => true
+    }
+    assert_true(rejected)
+  }
+}
+
+///|
 test "instrument cli accepts the i64 fuel maximum" {
   let options = parse_args([
     "in.wasm", "-o", "out.wasm", "--fuel", "9223372036854775807", "--max-stack-units",

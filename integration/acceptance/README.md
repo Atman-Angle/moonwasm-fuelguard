@@ -12,6 +12,19 @@ python3 -B integration/acceptance/check.py --group generated --group rejections
 ```
 
 The default selects all gates. Select groups with repeated `--group` arguments.
+The default layout is P0 with `fuel-v1`. To verify the S27 candidate and its
+frozen differential reference, run the same selected groups with each layout:
+
+```bash
+python3 -B integration/acceptance/check.py --codegen join-span-cached \
+  --group correctness --group generated --group rejections --out _build/s27/cached
+python3 -B integration/acceptance/check.py --codegen join-span \
+  --group correctness --group generated --group rejections --out _build/s27/reference
+```
+
+Both v1.2 reports run the dual-layout span oracle and verify the named cases
+and A14 against the layout named in the report. They also check three fresh
+CLI builds of the frozen F1 input per layout.
 
 | Group | Gates |
 | --- | --- |
@@ -34,14 +47,18 @@ gate is pending. Failures take precedence over blocked and pending gates.
 
 ## Generated corpus
 
-A14 uses seed `170026` and recipes `g00000`–`g09999`. Generated and mutated
+A14 uses seed `170026` for v1 and seed `270019` for v1.2, with recipes
+`g00000`–`g09999`. Generated and mutated
 recipes cover arithmetic, multi-value branches, loops, recursion, fixed-table
-indirect calls, passive data and bulk memory, externref tables, SIMD, and
+indirect calls, passive data and bulk memory, externref tables, and
 deliberate Fuel/growth limits. Each mutation changes a guest operand, operation,
 or table/control-flow arrangement. The recipes compute expected values and trap
 coordinates in Python. The MoonBit worker uses the same decode, built-in
 production pipeline, and encode APIs as the CLI. A15 exercises the actual file
-CLI, including its no-publication contract.
+CLI, including its no-publication contract and the SIMD refusals.
+The v1.2 set adds low-budget Barrier and unique-fallthrough families. It
+checks the actual v1.2 marker of each validated artifact and requires the
+frozen input-set SHA-256 to match.
 
 Each accepted recipe must have a distinct encoded input SHA-256. Both original
 and protected binaries are independently validated by wasm-tools and exercised

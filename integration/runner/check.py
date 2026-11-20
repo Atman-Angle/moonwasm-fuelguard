@@ -77,6 +77,20 @@ def resource_traps():
             diagnostic=f"resource-trap code={code} site=3")
 
 
+def first_entry_budget():
+    source = stack.compile_wat("runner-first-entry-source", """(module
+      (func $boot i32.const 1 if nop end)
+      (start $boot)
+      (func (export "go") (result i32) i32.const 1 if nop end i32.const 42))""")
+    for name, fuel in (("first-entry-exact", 7), ("first-entry-low", 6)):
+        product, _ = instrument(name, source, fuel=fuel, units=100000, depth=128)
+        if fuel == 7:
+            run(name, product, ("--invoke", "go"), output="42")
+        else:
+            run(name, product, ("--invoke", "go"), exit_code=1,
+                diagnostic="resource-trap code=1 site=9")
+
+
 def diagnostic_fixture(code, site, marker=MARKER):
     # A test producer deliberately constructs diagnostic states that the
     # real instrumenter cannot emit. Diagnostic globals begin at zero.
@@ -150,12 +164,11 @@ def wasi_and_values():
                            flags=("--allow-import", "wasi_snapshot_preview1.proc_exit"))
         run(f"wasi-exit-{status}", module, ("--wasi", "--allow-import", "wasi_snapshot_preview1.proc_exit"),
             exit_code=int(status != 0), diagnostic="wasi-exit status=7" if status else "")
-    for name in ("hello", "sha256_hash"):
-        path, expected = runtime.FIXTURES[name]
-        source = runtime.ROOT / path
-        assert runtime.sha256(source) == runtime.BASELINE_HASHES[name]
+    for name, source, expected, units, depth in stack.frozen_workloads():
+        if name not in ("hello", "json_parse", "sha256_hash"):
+            continue
         flags = ("--allow-import", FD_WRITE, "--max-memory-pages", 64, "--max-table-elements", 64)
-        product, _ = instrument(name, source, flags=flags)
+        product, _ = instrument(name, source, units=units, depth=depth, flags=flags)
         run(f"workload-{name}", product, WASI_WRITE, output=expected)
         if name == "hello":
             run("wasi-disabled", product, ("--allow-import", FD_WRITE), exit_code=2,
@@ -275,7 +288,7 @@ def execution_control():
 def main():
     global RUNNER
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--codegen", choices=("p0", "p1", "p2", "p2-prefix"), default="p0")
+    parser.add_argument("--codegen", choices=("p0", "p1", "p2", "p2-prefix", *stack.JOIN_LAYOUTS), default="p0")
     stack.CODEGEN = parser.parse_args().codegen
     assert platform.system() == "Linux" and platform.machine() == "x86_64"
     OUT.mkdir(parents=True, exist_ok=True)
@@ -305,13 +318,15 @@ def main():
                 lambda code, out, err: code == 0 and err == "" and TRUST_REQUIREMENT in out
                 and "The marker identifies the artifact format. The caller verifies provenance." in out)
     resource_traps()
+    if stack.CODEGEN in stack.JOIN_LAYOUTS:
+        first_entry_budget()
     native_failures()
     scalar = wasi_and_values()
     stack_profile_and_marker(scalar)
     execution_control()
     runtime.run("life-tests", ["bash", "-c", 'cd cmd/run && exec moon test --target native --release . '
                 '--target-dir "$1"', "test", target],
-                lambda code, out, err: code == 0 and "passed: 2" in out, timeout=600)
+                lambda code, out, err: code == 0 and "passed: 3" in out, timeout=600)
     print("S13 wasmoon runner checks passed")
 
 

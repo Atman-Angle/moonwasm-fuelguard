@@ -128,6 +128,10 @@ pub(all) enum CodegenLayout {
   P1
   P2
   P2Prefix
+  JoinSpan
+  JoinSpanCached
+  JoinSpanCompact
+  JoinSpanCompactV2
 }
 
 ///|
@@ -137,7 +141,35 @@ pub fn CodegenLayout::version(self : Self) -> String {
     P1 => SHARED_CODEGEN_VERSION
     P2 => HYBRID_CODEGEN_VERSION
     P2Prefix => PREFIX_CODEGEN_VERSION
+    JoinSpan => JOIN_CODEGEN_VERSION
+    JoinSpanCached => CACHED_JOIN_CODEGEN_VERSION
+    JoinSpanCompact => COMPACT_JOIN_CODEGEN_VERSION
+    JoinSpanCompactV2 => COMPACT_JOIN_V2_CODEGEN_VERSION
   }
+}
+
+///|
+pub fn CodegenLayout::fuel_model(self : Self) -> String {
+  if self.uses_join_spans() {
+    JOIN_FUEL_VERSION
+  } else {
+    fuel_v1_version
+  }
+}
+
+///|
+fn CodegenLayout::uses_join_spans(self : Self) -> Bool {
+  self is (JoinSpan | JoinSpanCached) || self.uses_compact_join()
+}
+
+///|
+fn CodegenLayout::uses_packed_stack(self : Self) -> Bool {
+  self is JoinSpanCached || self.uses_compact_join()
+}
+
+///|
+fn CodegenLayout::uses_compact_join(self : Self) -> Bool {
+  self is (JoinSpanCompact | JoinSpanCompactV2)
 }
 
 ///|

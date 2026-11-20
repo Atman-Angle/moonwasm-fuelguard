@@ -52,7 +52,7 @@
       "stdout": "json5 rounds=200 checksum=8928400\n",
       "result_i32": null,
       "entry": "_start",
-      "core_start": true,
+      "core_start": false,
       "windows": {
         "lifecycle": 1,
         "hot": 1
@@ -70,7 +70,7 @@
       "stdout": "Number(2584)\nNumber(0)\n",
       "result_i32": null,
       "entry": "_start",
-      "core_start": true,
+      "core_start": false,
       "windows": {
         "lifecycle": 1,
         "hot": 1
@@ -106,7 +106,7 @@
       "stdout": "json5 rounds=233 checksum=10405780\n",
       "result_i32": null,
       "entry": "_start",
-      "core_start": true,
+      "core_start": false,
       "windows": {
         "lifecycle": 1,
         "hot": 1
@@ -124,7 +124,7 @@
       "stdout": "Number(1597)\nNumber(0)\n",
       "result_i32": null,
       "entry": "_start",
-      "core_start": true,
+      "core_start": false,
       "windows": {
         "lifecycle": 1,
         "hot": 1

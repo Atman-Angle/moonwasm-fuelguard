@@ -16,7 +16,7 @@ pub fn FuelPass::config(self : Self) -> FuelConfig {
 ///|
 pub impl Pass for FuelPass with fn apply(self, wasm_module) {
   let semantic = analyze_semantic(wasm_module)
-  let plan = plan_fuel(semantic, None)
+  let plan = plan_fuel(semantic, None, wasm_module)
   match plan_growth(wasm_module, semantic, None, plan) {
     Err(error) => return Err(error)
     Ok(_) => ()

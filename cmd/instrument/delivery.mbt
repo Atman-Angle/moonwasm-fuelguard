@@ -310,8 +310,10 @@ async fn deliver_files(
     None => None
   }
   let staged : Array[StagedFile] = []
-  defer (for temporary in staged {
-    cleanup_staged(temporary)
+  defer @async.protect_from_cancel(() => {
+    for temporary in staged {
+      cleanup_staged(temporary)
+    }
   })
   let output_file = stage_delivery_file(output, wasm, staged, ops)
   let report_file = match report {

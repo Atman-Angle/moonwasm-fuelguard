@@ -174,9 +174,9 @@ fn invoke(instance : Instance, index : Int32?, expected : Int32?) -> Unit {
 ///|
 fn main raise {
   let args = @env.args()
-  guard args.length() >= 11 && args.length() <= 13 else {
+  guard args.length() >= 11 && args.length() <= 17 else {
     abort(
-      "expected SCHEDULE WINDOW BATCH WASI ENTRY RETURN STDOUT and 3 to 5 modules",
+      "expected SCHEDULE WINDOW BATCH WASI ENTRY RETURN STDOUT and 3 to 9 modules",
     )
   }
   let schedule = @fs.read_file_to_bytes(args[1])

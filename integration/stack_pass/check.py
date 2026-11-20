@@ -1,5 +1,6 @@
 """Run S11 against MoonBit-generated binaries in the two pinned Linux engines."""
 import argparse
+import json
 import platform
 import re
 import resource
@@ -8,13 +9,23 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import check as runtime
+from bench.dataset import DATASET_SHA256, MANIFEST
+from integration.generated.recipes import JOIN_LAYOUTS
 
 OUT = runtime.acceptance_directory() or runtime.ROOT / "_build/s11-stack"
 BUILT_TOOL = runtime.ROOT / "_build/wasm/debug/build/cmd/instrument/instrument.wasm"
 TOOL = BUILT_TOOL
 MAX = (1 << 63) - 1
 CODEGEN = "p0"
+
+
+def charge_helper_offset():
+    # The reference fixtures below contain charged, loop-free functions.
+    if CODEGEN in ("join-span-compact", "join-span-compact-v2"):
+        return 2
+    return int(CODEGEN in ("p1", *JOIN_LAYOUTS))
 
 
 def build_instrument(label):
@@ -143,7 +154,7 @@ def indirect():
     exact = costs[0] + costs[2]
     output, _ = instrument("indirect-exact", source, exact, 2, flags=flags)
     wat = print_wasm("indirect-exact", output)
-    offset = int(CODEGEN == "p1")
+    offset = charge_helper_offset()
     assert f'(export "target" (func {3 + offset}))' in wat
     assert f'(export "alias" (func {3 + offset}))' in wat
     assert f'(export "ind" (func {6 + offset}))' in wat
@@ -181,7 +192,7 @@ def starts():
     _, costs = instrument("start-audit", source)
     output, _ = instrument("start-exact", source, max(costs[0], costs[1]), 1)
     wat = print_wasm("start-exact", output)
-    wrapper = 2 + int(CODEGEN == "p1")
+    wrapper = 2 + charge_helper_offset()
     assert f"(start {wrapper})" in wat and f'(export "boot" (func {wrapper}))' in wat, wat
     for name, module in (("start-original", source), ("start-exact", output)):
         run(name, module, returns(invoke("peek"), ("i32", 42)),
@@ -201,7 +212,7 @@ def imported():
     read_imports = lambda wat: re.findall(r"^\s*\(import .*$", wat, flags=re.MULTILINE)
     before, after = print_wasm("import-before", source), print_wasm("import-after", output)
     assert read_imports(before) == read_imports(after)
-    wrapper = 2 + int(CODEGEN == "p1")
+    wrapper = 2 + charge_helper_offset()
     assert f'(export "host" (func {wrapper}))' in after and 'call $host' in after
     run("import-exact", output, returns(invoke("host", 3)), returns(invoke("run", 11)),
         returns(invoke("host", 4)))
@@ -244,7 +255,7 @@ def imported_start_and_table():
     output, _ = instrument("import-start-table-exact", source, costs[0] + costs[1], 2,
                            flags=flags)
     wat = print_wasm("import-start-table-exact", output)
-    wrapper = 2 + int(CODEGEN == "p1")
+    wrapper = 2 + charge_helper_offset()
     assert f"(start {wrapper})" in wat and f'(export "init" (func {wrapper}))' in wat
     assert re.search(rf"\(elem .*i32.const 0\) func {wrapper + 1}\)", wat), wat
     for name, module in (("import-start-original", source), ("import-start-table-exact", output)):
@@ -273,15 +284,23 @@ def typed_growth():
         returns(invoke("grow", 1), ("i32", 2)))
 
 
+def frozen_workloads():
+    assert runtime.sha256(MANIFEST) == DATASET_SHA256
+    doc = json.loads(MANIFEST.read_bytes())
+    apps = {row["path"]: row for row in doc["entries"]
+            if row["split"] == "tuning" and row["kind"] == "application"}
+    for name, (path, expected) in runtime.FIXTURES.items():
+        entry = apps[path]
+        assert entry["stdout"] == expected + "\n"
+        source = runtime.ROOT / path
+        assert source.stat().st_size == entry["bytes"] and runtime.sha256(source) == entry["sha256"]
+        yield name, source, expected, entry["stack_units"], entry["depth"]
+
+
 def workloads():
     flags = ("--allow-import", "wasi_snapshot_preview1.fd_write",
              "--max-memory-pages", 64, "--max-table-elements", 64)
-    for name, (path, expected) in runtime.FIXTURES.items():
-        source = runtime.ROOT / path
-        assert runtime.sha256(source) == runtime.BASELINE_HASHES[name]
-        # Lisp's second evaluation uses deep guest recursion. These are fixture
-        # limits for successful execution, not certified deployment limits.
-        units, depth = (500000, 2048) if name == "lisp_eval" else (100000, 128)
+    for name, source, expected, units, depth in frozen_workloads():
         output, _ = instrument(f"workload-{name}", source, units=units, depth=depth, flags=flags)
         for engine in ("wasmoon", "wasmtime"):
             runtime.run(f"{engine}-workload-{name}", runtime.invoke(engine, output),
@@ -306,7 +325,7 @@ def options():
 def main():
     global CODEGEN
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--codegen", choices=("p0", "p1", "p2"), default="p0")
+    parser.add_argument("--codegen", choices=("p0", "p1", "p2", *JOIN_LAYOUTS), default="p0")
     CODEGEN = parser.parse_args().codegen
     assert platform.system() == "Linux" and platform.machine() == "x86_64"
     runtime.OUT = OUT

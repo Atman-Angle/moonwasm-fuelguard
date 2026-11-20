@@ -8,11 +8,13 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from integration.generated.check import CommandLog, file_hash, save_json
-from integration.generated.recipes import SEED, generate
+from integration.generated.recipes import JOIN_LAYOUTS, SEED, generate
+
+A15_CASE_COUNT = 23
 from integration.policy.check import code_body
 
 
-def run(directory):
+def run(directory, codegen="p0"):
     log = CommandLog(directory / "commands.jsonl")
     target = ROOT / "_build/s17-reject"
     command, _ = log.run(["moon", "build", "--target", "wasm", "--debug", "cmd/instrument",
@@ -79,7 +81,7 @@ def run(directory):
             command, stdout = log.run(["moonrun", tool, raw, "-o", product, "--report", manifest,
                                        "--fuel", 100000, "--max-stack-units", 100000,
                                        "--max-call-depth", 64, "--max-memory-pages", 2,
-                                       "--max-table-elements", 2])
+                                       "--max-table-elements", 2, "--codegen", codegen])
             if "stderr" in command:
                 stderr = Path(command["stderr"]).read_text(errors="replace")
             success = (command["exit_code"] == 2 and expected in stdout + stderr
@@ -99,10 +101,12 @@ def run(directory):
                          "artifact_paths": {"input": str(raw), "output": str(product),
                                             "manifest": str(manifest)}})
     save_json(directory / "cases.json", outcomes)
+    assert len(outcomes) == A15_CASE_COUNT
     statuses = {case["status"] for case in outcomes}
     status = "FAIL" if "FAIL" in statuses else "BLOCKED" if "BLOCKED" in statuses else "PASS"
     save_json(directory / "summary.json",
-              {"status": status, "rejected": sum(case["status"] == "PASS" for case in outcomes),
+              {"status": status, "codegen": codegen,
+               "rejected": sum(case["status"] == "PASS" for case in outcomes),
                "requested": len(outcomes), "input_parent_sha256": file_hash(parent),
                "instrumenter_sha256": file_hash(tool), "cases_sha256": file_hash(directory / "cases.json")})
     return {"PASS": 0, "FAIL": 1, "BLOCKED": 2}[status]
@@ -111,10 +115,12 @@ def run(directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    directory = parser.parse_args().out.resolve()
+    parser.add_argument("--codegen", choices=("p0", *JOIN_LAYOUTS), default="p0")
+    args = parser.parse_args()
+    directory = args.out.resolve()
     try:
         directory.mkdir(parents=True)
-        return run(directory)
+        return run(directory, args.codegen)
     except (OSError, ValueError) as error:
         print(error, file=sys.stderr)
         return 2

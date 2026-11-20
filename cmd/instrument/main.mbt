@@ -5,9 +5,11 @@ fn print_usage() -> Unit {
   println("Usage:")
   println("  instrument <in.wasm> -o <out.wasm> --fuel <N>")
   println(
-    "             [--profile production-v1|fuel-growth-v1|legacy] [--cost-model \{@core.fuel_v1_version}]",
+    "             [--profile production-v1|fuel-growth-v1|legacy] [--cost-model \{@core.fuel_v1_version}|\{@core.JOIN_FUEL_VERSION}]",
   )
-  println("             [--codegen p0|p1|p2|p2-prefix]")
+  println(
+    "             [--codegen p0|p1|p2|p2-prefix|join-span|join-span-cached|join-span-compact|join-span-compact-v2]",
+  )
   println("             [--max-stack-units <N> --max-call-depth <N>]")
   println("             [--stack-layout] [--max-memory-pages <N>]")
   println("             [--max-table-elements <N>]")

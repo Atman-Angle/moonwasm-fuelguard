@@ -1,6 +1,7 @@
 import {
   "Atman-Angle/moonwasm-fuelguard" @core,
   "jtenner/starshine/fs",
+  "jtenner/starshine/lib",
   "moonbitlang/async",
   "moonbitlang/async/fs" @aio,
   "moonbitlang/async/os_error",

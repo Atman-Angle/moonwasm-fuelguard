@@ -11,6 +11,18 @@ pub const HYBRID_CODEGEN_VERSION = "p2-hybrid-loop-inline-sites21-v1"
 pub const PREFIX_CODEGEN_VERSION = "p2-prefix-exact-v1"
 
 ///|
+pub const JOIN_CODEGEN_VERSION = "join-span-debit-first-v1"
+
+///|
+pub const CACHED_JOIN_CODEGEN_VERSION = "join-span-packed-cache-v1"
+
+///|
+pub const COMPACT_JOIN_CODEGEN_VERSION = "join-span-compact-v1"
+
+///|
+pub const COMPACT_JOIN_V2_CODEGEN_VERSION = "join-span-compact-v2"
+
+///|
 pub const GROWTH_MODEL_VERSION = "growth-v1"
 
 ///|
@@ -231,9 +243,9 @@ fn builtin_manifest_details(
     }
   }
   let limits = config.stack_config()
-  {
+  let details : Map[String, Json] = {
     "profile": Json(profile),
-    "fuel_model": Json(semantic.version),
+    "fuel_model": Json(config.codegen().fuel_model()),
     "stack_model": manifest_optional(
       if config.profile() is Legacy {
         None
@@ -260,4 +272,19 @@ fn builtin_manifest_details(
     "appended": appended_items(semantic, output),
     "sites": Json(sites),
   }
+  if config.codegen().uses_join_spans() {
+    let spans : Array[Json] = []
+    for function in fuel {
+      for offset, span in function.join_spans {
+        if span is Some(span) {
+          spans.push({
+            "first_site": Json(function.site_start + offset + 1),
+            "length": Json(span.count),
+          })
+        }
+      }
+    }
+    details["fuel_spans"] = Json(spans)
+  }
+  Json::object(details)
 }

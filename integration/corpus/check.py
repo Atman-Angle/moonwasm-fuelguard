@@ -24,6 +24,15 @@ WASI_FLAGS = ("--wasi", "--wasi-stdout", "--allow-import", FD_WRITE)
 STAGES = ["FuelPass", "GrowthPass", "StackPass"]
 SOURCE = Path(__file__).resolve().parent
 CODEGEN = "p0"
+LAYOUTS = {
+    "p0": "inline-per-instruction-v1", "p1": "p1-helper-v1",
+    "p2": "p2-hybrid-loop-inline-sites21-v1",
+    "join-span": "join-span-debit-first-v1",
+    "join-span-cached": "join-span-packed-cache-v1",
+    "join-span-compact": "join-span-compact-v1",
+    "join-span-compact-v2": "join-span-compact-v2",
+}
+JOIN_LAYOUTS = stack.JOIN_LAYOUTS
 
 
 def cli(*args):
@@ -62,9 +71,7 @@ def instrument(name, source, *, fuel=MAX, units=100000, depth=64,
     manifest = json.loads(report.read_bytes())
     assert manifest["passes"] == STAGES and manifest["input_sha256"] == initial_hash
     assert manifest["output_sha256"] == runtime.sha256(output)
-    assert manifest["instrumentation"]["codegen"] == {
-        "p0": "inline-per-instruction-v1", "p1": "p1-helper-v1",
-        "p2": "p2-hybrid-loop-inline-sites21-v1"}[CODEGEN]
+    assert manifest["instrumentation"]["codegen"] == LAYOUTS[CODEGEN]
     runtime.run(f"verify-{name}", cli("verify", output, "--report", report), runtime.ok)
     runtime.run(f"validate-{name}", ["wasm-tools", "validate", output], runtime.ok)
     assert imports(stack.print_wasm(f"{name}-original", source)) == imports(
@@ -113,13 +120,10 @@ def build_runner():
 
 
 def workloads(runner):
-    settings = {"lisp_eval": (500000, 2048)}
-    for index, (name, (path, expected)) in enumerate(runtime.FIXTURES.items()):
+    for index, (name, source, expected, units, depth) in enumerate(stack.frozen_workloads()):
         case = f"F{index}-{name}"
-        source = runtime.artifact(f"{case}-locked", ROOT / path)
-        assert runtime.sha256(source) == runtime.BASELINE_HASHES[name]
+        runtime.artifact(f"{case}-locked", source)
         runtime.run(f"validate-{case}-original", ["wasm-tools", "validate", source], runtime.ok)
-        units, depth = settings.get(name, (100000, 128))
         product, _ = instrument(case, source, units=units, depth=depth, memory=64,
                                 table=64, allowed=(FD_WRITE,))
         run_wasi(case, source, product, expected)
@@ -164,15 +168,24 @@ def workload_depth_limit(runner, bounded):
     assert "pair" in observed, "runner did not report a resource trap"
     pair = observed["pair"]
     # S25: the coredump globals must agree with the runner-observed trap pair.
-    for kind, value in zip(("code", "site"), pair):
-        assert f"(global (;{trap_exports[kind]};) (mut i32) i32.const {value})" in dump, kind
+    def verify_globals(snapshot):
+        for kind, value in zip(("code", "site"), pair):
+            assert f"(global (;{trap_exports[kind]};) (mut i32) i32.const {value})" in snapshot, kind
+
+    verify_globals(dump)
 
     def same_trap(rc, out, err):
         match = re.search(r"resource-trap code=(\d+) site=(\d+)", err)
         return rc > 0 and out == "Number(2584)" and match and (match.group(1), match.group(2)) == pair
 
-    for label in ("wasmoon", "wasmtime"):
-        runtime.run(f"F2-limited-{label}-site-repeat", runtime.invoke(label, bounded), same_trap)
+    # Standalone engine CLIs report a native Wasm trap. The product runner
+    # reads the live wasmoon instance, and Wasmtime exposes its globals in a dump.
+    runtime.run("F2-limited-wasmoon-repeat", runtime.invoke("wasmoon", bounded), unreachable)
+    runtime.run("F2-limited-product-runner-site-repeat", [runner, bounded, *WASI_FLAGS], same_trap)
+    repeat_core = runtime.OUT / "F2-limited-repeat.core.wasm"
+    runtime.run("F2-limited-wasmtime-site-repeat", [*wasmtime[:-1], "-D", f"coredump={repeat_core}", bounded],
+                unreachable)
+    verify_globals(stack.print_wasm("F2-limited-wasmtime-repeat-core", repeat_core))
     for label in ("wasmoon", "wasmtime", "product-runner"):
         assert (runtime.OUT / f"F2-limited-{label}.stdout").read_bytes() == b"Number(2584)\n"
 
@@ -224,9 +237,42 @@ def reproducibility(source):
     assert len({runtime.sha256(path) for path in outputs}) == 1
     assert manifests[0] == manifests[1] == manifests[2]
     assert len({runtime.sha256(path.with_suffix(".json")) for path in outputs}) == 1
-    assert manifests[0]["instrumentation"]["fuel_model"] == "fuel-v1"
+    model = "fuel-v1.2" if CODEGEN in JOIN_LAYOUTS else "fuel-v1"
+    assert manifests[0]["instrumentation"]["fuel_model"] == model
     instrument("repro-unknown-model", source, extra=("--cost-model", "fuel-v99"),
                error="unknown --cost-model")
+    if CODEGEN in JOIN_LAYOUTS:
+        locked = next((source, units, depth) for name, source, _, units, depth
+                      in stack.frozen_workloads() if name == "json_parse")
+        app, units, depth = locked
+        runs = [instrument(f"repro-f1-{number}", app, units=units, depth=depth,
+                           memory=64, table=64, allowed=(FD_WRITE,)) for number in range(1, 4)]
+        paths, reports = zip(*runs)
+        assert len({runtime.sha256(p) for p in paths}) == 1
+        assert len({runtime.sha256(p.with_suffix(".json")) for p in paths}) == 1
+        assert reports[0]["instrumentation"]["fuel_model"] == "fuel-v1.2"
+        for version in ("fuel-v1", "fuel-v1.2"):
+            other = "p0" if version == "fuel-v1.2" else CODEGEN
+            target = runtime.OUT / f"repro-f1-mismatch-{version}.wasm"
+            runtime.run(f"reject-f1-model-{version}", cli(app, "-o", target, "--fuel", MAX,
+                        "--codegen", other, "--cost-model", version, "--max-memory-pages", 64,
+                        "--max-table-elements", 64, "--max-stack-units", units,
+                        "--max-call-depth", depth, "--allow-import", FD_WRITE),
+                        lambda rc, out, err: rc == 2 and "does not match" in out + err)
+            assert not target.exists()
+        old_wasm = runtime.OUT / "repro-f1-fuel-v1.wasm"
+        old_manifest = old_wasm.with_suffix(".json")
+        runtime.run("repro-f1-fuel-v1", cli(app, "-o", old_wasm, "--report", old_manifest,
+                    "--fuel", MAX, "--cost-model", "fuel-v1", "--codegen", "p0",
+                    "--max-memory-pages", 64, "--max-table-elements", 64,
+                    "--max-stack-units", units, "--max-call-depth", depth, "--allow-import", FD_WRITE),
+                    runtime.ok)
+        runtime.run("verify-repro-f1-fuel-v1", cli("verify", old_wasm, "--report", old_manifest), runtime.ok)
+        runtime.run("validate-repro-f1-fuel-v1", ["wasm-tools", "validate", old_wasm], runtime.ok)
+        old = json.loads(old_manifest.read_bytes())
+        assert old["instrumentation"]["fuel_model"] == "fuel-v1"
+        assert old["input_sha256"] == reports[0]["input_sha256"]
+        assert runtime.sha256(old_wasm) != runtime.sha256(paths[0])
 
 
 def allocation_failure(runner):
@@ -403,8 +449,10 @@ def demo():
     layout = (runtime.OUT / "instrument-wide-shallow-room.stdout").read_text()
     rows = re.findall(r"stack function=(\d+).*? C=(\d+)", layout)
     expected_rows = [("0", "132"), ("1", "646")]
-    if CODEGEN in ("p1", "p2"):
+    if CODEGEN in ("p1", "p2", *JOIN_LAYOUTS):
         expected_rows.append(("2", "64"))
+    if CODEGEN in ("join-span-compact", "join-span-compact-v2"):
+        expected_rows.append(("3", "64"))
     expected_rows.append((str(len(expected_rows)), "98"))
     assert rows == expected_rows, rows
     stack.run("wide-shallow-room", accepted, i32("wide", 42))
@@ -418,7 +466,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--group", choices=("strict", "workloads", "boundaries", "demo"))
     global CODEGEN
-    parser.add_argument("--codegen", choices=("p0", "p1", "p2"), default="p0")
+    parser.add_argument("--codegen", choices=LAYOUTS, default="p0")
     options = parser.parse_args()
     group, CODEGEN = options.group, options.codegen
     if platform.system() != "Linux" or platform.machine() != "x86_64":
@@ -437,6 +485,7 @@ def main():
                     rc == 0 and re.search(rf"(?<![\d.]){re.escape(version)}(?![\d.])", out + err))
     runtime.run("version-moon", ["moon", "version"], runtime.ok)
     stack.build_instrument("build-instrument")
+    stack.CODEGEN = CODEGEN
     if group in (None, "strict"):
         modules = {name: compile_source(f"{name}-source", SOURCE / f"{name}.wat")
                    for name in ("control", "memory", "extern", "numeric")}

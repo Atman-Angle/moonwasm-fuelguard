@@ -6,6 +6,10 @@ priv struct FuelState {
   trap_site_global : @lib.GlobalIdx
   charge_helper : @lib.FuncIdx?
   prefix_failure : @lib.FuncIdx?
+  join_failure : @lib.FuncIdx?
+  join_shared : @lib.FuncIdx?
+  compact_join : Bool
+  coalesce_join_publications : Bool
 }
 
 ///|
@@ -97,6 +101,10 @@ fn add_fuel_state(
         trap_site_global,
         charge_helper: None,
         prefix_failure: None,
+        join_failure: None,
+        join_shared: None,
+        compact_join: false,
+        coalesce_join_publications: false,
       })
     }
     Err(error) => Err(error)

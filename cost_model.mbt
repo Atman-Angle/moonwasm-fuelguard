@@ -17,6 +17,29 @@ pub(all) struct FuelV1Rule {
 pub let fuel_v1_version : String = "fuel-v1"
 
 ///|
+pub const JOIN_FUEL_VERSION = "fuel-v1.2"
+
+///|
+priv enum JoinBoundary {
+  Sequence
+  Transfer
+  Dynamic
+}
+
+///|
+// Block exits, loop heads and if arms are resolved in the structured planner.
+// A fuel-v1 Barrier alone no longer ends a span.
+fn fuel_v1_2_boundary(opcode : String, rule : FuelV1Rule) -> JoinBoundary {
+  if rule.per_unit > 0L {
+    return Dynamic
+  }
+  match opcode {
+    "br" | "br_if" | "br_table" | "return" | "unreachable" => Transfer
+    _ => Sequence
+  }
+}
+
+///|
 /// Exact core-Wasm mnemonics. Feature and immediate validation remains separate.
 pub fn fuel_v1_rule(opcode : String) -> FuelV1Rule? {
   match opcode {
@@ -153,8 +176,7 @@ pub fn fuel_v1_rule(opcode : String) -> FuelV1Rule? {
     | "f64.convert_i64_s"
     | "f64.convert_i64_u"
     | "f32.demote_f64"
-    | "f64.promote_f32" =>
-      Some({ base: 2L, per_unit: 0L, boundary: Prefix, })
+    | "f64.promote_f32" => Some({ base: 2L, per_unit: 0L, boundary: Prefix, })
     "i32.div_s"
     | "i32.div_u"
     | "i32.rem_s"

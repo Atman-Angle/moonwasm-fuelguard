@@ -10,6 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BENCH = ROOT / "bench"
 MANIFEST = BENCH / "dataset.json"
+DATASET_SHA256 = "ada027679aaab88d850b33e7129b5b5b9fbbcff2b2bc2e8316560b547aca8836"
 
 
 def sha256(path):
@@ -142,12 +143,15 @@ def freeze(work):
     entries = []
 
     def add(name, path, split, kind, *, output="", entry=None, value=None,
-            lifecycle=1, hot=None, has_start=False, depth=128, units=100000, **extra):
+            lifecycle=1, hot=None, has_start=None, depth=128, units=100000, **extra):
         run(["wasm-tools", "validate", path])
+        core_start = wasm_start(path) is not None
+        if has_start is not None and core_start != has_start:
+            raise ValueError(f"unexpected core start section: {name}")
         entries.append(dict(
             id=name, path=path.relative_to(ROOT).as_posix(), sha256=sha256(path),
             bytes=path.stat().st_size, split=split, kind=kind,
-            stdout=output, result_i32=value, entry=entry, core_start=has_start,
+            stdout=output, result_i32=value, entry=entry, core_start=core_start,
             windows=({"lifecycle": lifecycle} if hot is None else
                      {"lifecycle": lifecycle, "hot": hot}) if kind != "build" else {},
             stack_units=units, depth=depth, **extra,
@@ -172,7 +176,7 @@ def freeze(work):
         is_lisp = name.startswith("F2")
         add(name, ROOT / path, "tuning", "application", output=expected, entry="_start",
             lifecycle=8 if is_hello else 1, hot=32 if is_hello else 1,
-            has_start=not is_hello, depth=2048 if is_lisp else 128,
+            depth=2048 if is_lisp else 128,
             units=500000 if is_lisp else 100000)
 
     for name, changes, expected in [
@@ -189,7 +193,7 @@ def freeze(work):
         holdout_workload(name, changes, work, path)
         is_lisp = name == "lisp_eval"
         add(path.stem, path, "holdout", "application", output=expected, entry="_start",
-            hot=1, has_start=True, depth=2048 if is_lisp else 128,
+            hot=1, depth=2048 if is_lisp else 128,
             units=500000 if is_lisp else 100000)
 
     for split, count, step in [("tuning", 4096, 7), ("holdout", 5379, 11)]:

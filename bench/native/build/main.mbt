@@ -30,6 +30,10 @@ fn main raise {
     "p1" => @core.P1
     "p2" => @core.P2
     "p2-prefix" => @core.P2Prefix
+    "join-span" => @core.JoinSpan
+    "join-span-cached" => @core.JoinSpanCached
+    "join-span-compact" => @core.JoinSpanCompact
+    "join-span-compact-v2" => @core.JoinSpanCompactV2
     _ => abort("unknown build variant")
   }
   let config = @core.InstrumentConfig::new(

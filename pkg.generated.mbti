@@ -8,9 +8,21 @@ import {
 // Values
 pub const BUILTIN_CODEGEN_VERSION : String = "inline-per-instruction-v1"
 
+pub const CACHED_JOIN_CODEGEN_VERSION : String = "join-span-packed-cache-v1"
+
+pub const COMPACT_JOIN_CODEGEN_VERSION : String = "join-span-compact-v1"
+
+pub const COMPACT_JOIN_V2_CODEGEN_VERSION : String = "join-span-compact-v2"
+
 pub const GROWTH_MODEL_VERSION : String = "growth-v1"
 
 pub const HYBRID_CODEGEN_VERSION : String = "p2-hybrid-loop-inline-sites21-v1"
+
+pub const JOIN_CODEGEN_VERSION : String = "join-span-debit-first-v1"
+
+pub const JOIN_FUEL_VERSION : String = "fuel-v1.2"
+
+pub const JOIN_SPAN_LIMIT : Int32 = 19
 
 pub const PREFIX_CODEGEN_VERSION : String = "p2-prefix-exact-v1"
 
@@ -64,7 +76,12 @@ pub(all) enum CodegenLayout {
   P1
   P2
   P2Prefix
+  JoinSpan
+  JoinSpanCached
+  JoinSpanCompact
+  JoinSpanCompactV2
 }
+pub fn CodegenLayout::fuel_model(Self) -> String
 pub fn CodegenLayout::version(Self) -> String
 
 pub struct FuelConfig {

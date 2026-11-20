@@ -86,7 +86,17 @@ priv struct StackGlobals {
   depth : @lib.GlobalIdx
   code : @lib.GlobalIdx
   site : @lib.GlobalIdx
+  packed : Bool
 }
+
+///|
+const MAX_PACKED_STACK_COUNTER : Int64 = 0x7fff_ffffL
+
+///|
+const PACKED_STACK_SIGNS : Int64 = -9223372034707292160L
+
+///|
+const PACKED_STACK_DEPTH_STEP : Int64 = 1L << 32
 
 ///|
 fn stack_counter(value : Int64) -> @lib.Global {
@@ -112,12 +122,48 @@ fn stack_amount(value : Int64) -> @lib.Instruction {
 }
 
 ///|
+fn StackGlobals::prepare_packed(
+  self : Self,
+  out : Array[@lib.Instruction],
+) -> Unit {
+  // The runner admits the two declared budgets before instantiation. A zero
+  // depth global records that the first external entry already packed them.
+  let depth = @lib.Instruction::global_get(self.depth)
+  let zero = stack_amount(0L)
+  out.append([
+    depth,
+    zero,
+    @lib.Instruction::i64_ne(),
+    @lib.Instruction::if_(
+      @lib.BlockType::void_(),
+      [
+        depth,
+        stack_amount(32L),
+        @lib.Instruction::i64_shl(),
+        @lib.Instruction::global_get(self.units),
+        @lib.Instruction::i64_or(),
+        @lib.Instruction::global_set(self.units),
+        zero,
+        @lib.Instruction::global_set(self.depth),
+      ],
+      None,
+    ),
+  ])
+}
+
+///|
 fn StackGlobals::reserve(
   self : Self,
   out : Array[@lib.Instruction],
   cost : Int64,
   site : @lib.Instruction,
+  leaf~ : Bool = false,
+  checked~ : Bool = false,
 ) -> Unit {
+  if self.packed {
+    self.reserve_packed(out, cost, site, leaf, checked)
+    return
+  }
   // Both tests precede either update. Operands remain live below this balanced sequence.
   out.append([
     @lib.Instruction::global_get(self.units),
@@ -148,11 +194,78 @@ fn StackGlobals::reserve(
 }
 
 ///|
+fn StackGlobals::reserve_packed(
+  self : Self,
+  out : Array[@lib.Instruction],
+  cost : Int64,
+  site : @lib.Instruction,
+  leaf : Bool,
+  checked : Bool,
+) -> Unit {
+  // The two nonnegative lanes are at most i32::MAX before subtraction.
+  // A borrow out of the low lane already means Stack failure, regardless of
+  // the resulting high lane. Without that borrow, the high lane checks Depth.
+  let balance = @lib.Instruction::global_get(self.units)
+  let store = @lib.Instruction::global_set(self.units)
+  let debit = stack_amount(PACKED_STACK_DEPTH_STEP + cost)
+  if checked {
+    if !leaf {
+      out.append([balance, debit, @lib.Instruction::i64_sub(), store])
+    }
+    return
+  }
+  out.append([balance, debit, @lib.Instruction::i64_sub()])
+  if !leaf {
+    out.append([store, balance])
+  }
+  let cold = [
+    stack_const(TrapCode::Stack.to_code()),
+    stack_const(TrapCode::Depth.to_code()),
+    balance,
+    @lib.Instruction::i32_wrap_i64(),
+  ]
+  if leaf {
+    cold.append([stack_const(cost.to_int()), @lib.Instruction::i32_lt_u()])
+  } else {
+    cold.append([stack_const(0), @lib.Instruction::i32_lt_s()])
+  }
+  cold.push(@lib.Instruction::select())
+  if !leaf {
+    cold.append([balance, debit, @lib.Instruction::i64_add(), store])
+  }
+  cold.append([
+    @lib.Instruction::global_set(self.code),
+    site,
+    @lib.Instruction::global_set(self.site),
+    @lib.Instruction::unreachable_(),
+  ])
+  out.append([
+    stack_amount(PACKED_STACK_SIGNS),
+    @lib.Instruction::i64_and(),
+    stack_amount(0L),
+    @lib.Instruction::i64_ne(),
+    @lib.Instruction::if_(@lib.BlockType::void_(), cold, None),
+  ])
+}
+
+///|
 fn StackGlobals::release(
   self : Self,
   out : Array[@lib.Instruction],
   cost : Int64,
+  leaf~ : Bool = false,
 ) -> Unit {
+  if self.packed {
+    if !leaf {
+      out.append([
+        @lib.Instruction::global_get(self.units),
+        stack_amount(PACKED_STACK_DEPTH_STEP + cost),
+        @lib.Instruction::i64_add(),
+        @lib.Instruction::global_set(self.units),
+      ])
+    }
+    return
+  }
   // A normal return reaches this point with every result still on the stack.
   out.append([
     @lib.Instruction::global_get(self.depth),
@@ -170,7 +283,9 @@ fn StackGlobals::release(
 priv struct StackRewrite {
   original_count : Int32
   costs : Array[Int64]
+  leaves : Array[Bool]
   globals : StackGlobals
+  reuse_checked_bound : Bool
   indirect_types : Map[@lib.TypeIdx, @lib.TypeIdx]
 }
 
@@ -181,16 +296,28 @@ fn StackRewrite::body(
   calls : Array[(@lib.Instruction, Int32)],
   cursor : Ref[Int32],
   temp : @lib.LocalIdx?,
+  inherited_bound : Int64,
 ) -> Array[@lib.Instruction] raise StackAuditError {
+  let mut checked_bound = inherited_bound
   let out = Array(capacity=body.length())
   for instruction in body {
     match instruction {
       @lib.Call(target) if func_number(target) < self.original_count => {
         let site = verify_stack_call(instruction, calls, cursor)
-        let cost = self.costs[func_number(target)]
-        self.globals.reserve(out, cost, stack_const(site))
+        let index = func_number(target)
+        let cost = self.costs[index]
+        // A closed leaf cannot observe its private reservation or re-enter.
+        // The caller still checks C and depth before entering its native frame.
+        let leaf = self.leaves[index]
+        // A dominating successful check proves this frame and one more
+        // depth unit fit. A normal return restores the caller's counters.
+        let checked = self.reuse_checked_bound && cost <= checked_bound
+        self.globals.reserve(out, cost, stack_const(site), leaf~, checked~)
+        if self.reuse_checked_bound && !checked {
+          checked_bound = cost
+        }
         out.push(instruction)
-        self.globals.release(out, cost)
+        self.globals.release(out, cost, leaf~)
       }
       @lib.CallIndirect(type_index, table) => {
         let site = verify_stack_call(instruction, calls, cursor)
@@ -210,20 +337,21 @@ fn StackRewrite::body(
         out.push(
           @lib.Instruction::block(
             ty,
-            @lib.Expr::new(self.body(child, calls, cursor, temp)),
+            @lib.Expr::new(self.body(child, calls, cursor, temp, checked_bound)),
           ),
         )
       @lib.Loop(ty, @lib.Expr(child)) =>
         out.push(
           @lib.Instruction::loop_(
             ty,
-            @lib.Expr::new(self.body(child, calls, cursor, temp)),
+            @lib.Expr::new(self.body(child, calls, cursor, temp, checked_bound)),
           ),
         )
       @lib.If(ty, yes, no) => {
-        let then_body = self.body(yes, calls, cursor, temp)
+        let then_body = self.body(yes, calls, cursor, temp, checked_bound)
         let else_body = match no {
-          Some(other) => Some(self.body(other, calls, cursor, temp))
+          Some(other) =>
+            Some(self.body(other, calls, cursor, temp, checked_bound))
           None => None
         }
         out.push(@lib.Instruction::if_(ty, then_body, else_body))
@@ -264,6 +392,9 @@ fn StackRewrite::wrapper(
       )
   }
   let body = []
+  if self.globals.packed && entry_site is Some(_) {
+    self.globals.prepare_packed(body)
+  }
   let cost = self.costs[target]
   self.globals.reserve(body, cost, site)
   for i in 0..<params.length() {
@@ -429,9 +560,19 @@ fn apply_stack(
   fuel : FuelState,
   plan : StackPlan,
   config : StackConfig,
+  packed~ : Bool = false,
+  reuse_checked_bound~ : Bool = false,
   stage~ : (String) -> Unit = fn(_) { () },
 ) -> Result[PassResult, InstrumentError] {
-  build_stack_module(metered, fuel, plan, config, stage~) catch {
+  build_stack_module(
+    metered,
+    fuel,
+    plan,
+    config,
+    packed,
+    reuse_checked_bound,
+    stage~,
+  ) catch {
     StackError(reason) => Err(StackAnalysisFailed(reason))
   }
 }
@@ -442,6 +583,8 @@ fn build_stack_module(
   fuel : FuelState,
   plan : StackPlan,
   config : StackConfig,
+  packed : Bool,
+  reuse_checked_bound : Bool,
   stage~ : (String) -> Unit = fn(_) { () },
 ) -> Result[PassResult, InstrumentError] raise StackAuditError {
   let sites = plan.sites
@@ -468,16 +611,25 @@ fn build_stack_module(
   types.append(plan.types)
   let global_base = imported_global_count(metered) +
     defined_global_count(metered)
+  let packed = packed &&
+    config.max_units <= MAX_PACKED_STACK_COUNTER &&
+    config.max_depth <= MAX_PACKED_STACK_COUNTER &&
+    plan.costs.all(fn(cost) { 0L < cost && cost <= MAX_PACKED_STACK_COUNTER })
   let globals = StackGlobals::{
     units: stack_global(global_base),
     depth: stack_global(global_base + 1),
     code: fuel.trap_global,
     site: fuel.trap_site_global,
+    packed,
   }
   let rewrite = StackRewrite::{
     original_count: count,
     costs: plan.costs,
+    leaves: Array::makei(count, fn(i) {
+      packed && i >= imported && sites.calls[i].is_empty()
+    }),
     globals,
+    reuse_checked_bound: packed && reuse_checked_bound,
     indirect_types: plan.indirect_types,
   }
   for i in imported..<count {
@@ -491,7 +643,7 @@ fn build_stack_module(
       new_locals.push(@lib.ValType::i32())
     }
     let cursor = Ref(0)
-    let updated = rewrite.body(body, sites.calls[i], cursor, temp)
+    let updated = rewrite.body(body, sites.calls[i], cursor, temp, 0L)
     if cursor.val != sites.calls[i].length() {
       raise StackError("Fuel/Growth dropped an original call")
     }

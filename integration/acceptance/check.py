@@ -1,7 +1,7 @@
 """Run FuelGuard acceptance groups and record the status of A01–A24."""
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
@@ -16,15 +16,17 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from integration.generated.check import CommandLog, file_hash, save_json
-from integration.generated.recipes import COUNT, SEED
+from integration.generated.check import CommandLog, JOIN_MARKERS, file_hash, save_json
+from integration.generated.recipes import COUNT, JOIN_LAYOUTS, JOIN_SEED, SEED
+from integration.generated.reject import A15_CASE_COUNT
 
 SCHEMA = "fuelguard-acceptance-v1"
 TOOLS = {"wasmoon": "0.18.0", "wasmtime": "50.0.0", "wasm-tools": "1.263.0"}
 STATUSES = ("FAIL", "BLOCKED", "NOT_RUN", "PASS")
 PYTHON = (sys.executable, "-B")
 PINS = ("moon", "moonrun", "wasm-tools", "wasmoon", "wasmtime")
-RAW_CHECKS = {"named-corpus", "pipeline", "stack", "runner", "bounded-refusals", "file-faults"}
+RAW_CHECKS = {"named-corpus", "named-workloads", "named-demo", "pipeline", "stack", "runner",
+              "bounded-refusals", "file-faults"}
 
 
 @dataclass(frozen=True)
@@ -72,6 +74,35 @@ FUTURE = {
 }
 
 
+def configured_groups(codegen):
+    if codegen == "p0":
+        return GROUPS
+    selectable = {"named-corpus", "named-workloads", "named-demo", "pipeline", "stack", "runner",
+                  "generation", "mutated-refusals", "bounded-refusals"}
+    groups = dict(GROUPS)
+    groups["correctness"] += (
+        Check("named-workloads", (11, 12, 13), (*PYTHON, "integration/corpus/check.py",
+              "--group", "workloads"), (*PINS, "bash", "cc", "prlimit")),
+        Check("named-demo", (2, 3, 5, 7, 12), (*PYTHON, "integration/corpus/check.py",
+              "--group", "demo"), PINS),
+        Check("join-oracle", (2, 3, 4, 6, 7, 16), (*PYTHON, "integration/fuel_cache/check.py"), PINS),
+        Check("moon-strict", (1,), ("moon", "check", "--target", "wasm", "--deny-warn"), ("moon",)),
+    )
+    for group, suite in groups.items():
+        configured = []
+        for check in suite:
+            argv = check.argv
+            if check.name in selectable:
+                argv = (*argv, "--codegen", codegen)
+            if check.name == "join-oracle" and codegen == "join-span-compact-v2":
+                argv = (*argv, "--include-compact-v2")
+            if check.name == "named-corpus":
+                argv = (*argv, "--group", "strict")
+            configured.append(replace(check, argv=argv))
+        groups[group] = tuple(configured)
+    return groups
+
+
 def disposition(statuses):
     return next(status for status in STATUSES if status in statuses)
 
@@ -115,6 +146,7 @@ def source_identity(log, evidence):
 def source_files(evidence):
     extensions = {".mbt", ".pkg", ".mod", ".work", ".wasm", ".wat", ".py", ".sh", ".c"}
     files = [p for p in ROOT.iterdir() if p.suffix in extensions]
+    files.extend(ROOT / path for path in ("bench/dataset.json", "bench/dataset.py"))
     for folder in ("cmd", "runner", "fixtures", "integration", "scripts"):
         for base, dirs, names in os.walk(ROOT / folder):
             dirs[:] = [name for name in dirs if not name.startswith(".")
@@ -157,7 +189,7 @@ def group_blocker(check, tools, environment, log):
     return None
 
 
-def run_check(check, directory, tools, environment, jobs, inject):
+def run_check(check, directory, tools, environment, jobs, inject, codegen):
     log = CommandLog(directory / f"{check.name}.jsonl")
     reason = group_blocker(check, tools, environment, log)
     result = {"check_id": check.name, "gate_ids": [f"A{n:02d}" for n in check.gates],
@@ -173,6 +205,9 @@ def run_check(check, directory, tools, environment, jobs, inject):
     elif check.name == "mutated-refusals":
         raw = directory / "rejected"
         argv += ["--out", raw]
+    elif check.name == "join-oracle":
+        raw = directory / "join-oracle-artifacts"
+        argv += ["--out", raw]
     if check.name == "delivery-tests":
         argv += ["--filter", "partial report staging failure leaves both final paths unused"]
     env = dict(os.environ)
@@ -180,7 +215,7 @@ def run_check(check, directory, tools, environment, jobs, inject):
     if check.name in RAW_CHECKS:
         raw = directory / f"{check.name}-artifacts"
         env["FUELGUARD_CHECK_EVIDENCE"] = str(raw)
-    if check.name in RAW_CHECKS or check.name in ("generation", "mutated-refusals"):
+    if check.name in RAW_CHECKS or check.name in ("generation", "mutated-refusals", "join-oracle"):
         result["artifact_directory"] = str(raw)
     command, stdout = log.run(argv, timeout=check.timeout, env=env)
     rc = command["exit_code"]
@@ -191,11 +226,11 @@ def run_check(check, directory, tools, environment, jobs, inject):
         if not re.search(r"Total tests: [1-9]\d*, passed: [1-9]\d*, failed: 0\.", stdout):
             result.update(status="FAIL", reason="MoonBit command did not report a nonempty passing test set")
     if check.name in ("generation", "mutated-refusals"):
-        attach_corpus(check.name, raw, result, rc)
+        attach_corpus(check.name, raw, result, rc, codegen)
     return result
 
 
-def attach_corpus(name, raw, result, rc):
+def attach_corpus(name, raw, result, rc, codegen):
     summary_file = raw / "summary.json"
     if not summary_file.is_file():
         if rc == 0:
@@ -214,21 +249,27 @@ def attach_corpus(name, raw, result, rc):
         if name == "generation":
             required = ("requested", "input_validated", "unique_input_hashes",
                         "instrumented", "output_validated", "executed_both_engines")
-            complete = (summary.get("seed") == SEED and summary.get("status") == "PASS"
+            seed = JOIN_SEED if codegen in JOIN_LAYOUTS else SEED
+            complete = (summary.get("seed") == seed and summary.get("status") == "PASS"
+                        and summary.get("codegen") == codegen
                         and all(summary.get(key) == COUNT for key in required))
+            if codegen in JOIN_LAYOUTS:
+                complete = complete and summary.get("frozen_input_set_match") is True
         else:
             complete = (summary.get("status") == "PASS" and
-                        summary.get("rejected") == summary.get("requested") == 7)
+                        summary.get("codegen") == codegen and
+                        summary.get("rejected") == summary.get("requested") == A15_CASE_COUNT)
         if not complete:
             result.update(status="FAIL", reason="corpus summary does not meet the group acceptance threshold")
     elif rc == 2 and summary.get("status") in ("BLOCKED", "NOT_RUN"):
         result.update(status=summary["status"], reason=summary.get("reason", "corpus did not complete"))
 
 
-def run_acceptance(directory, selected, jobs, inject):
+def run_acceptance(directory, selected, jobs, inject, codegen):
     log = CommandLog(directory / "environment.jsonl")
     environment = environment_problem()
-    checks = {check.name: check for group in selected for check in GROUPS[group]}
+    groups = configured_groups(codegen)
+    checks = {check.name: check for group in selected for check in groups[group]}
     tools, identity = {}, None
     try:
         if not environment:
@@ -239,7 +280,7 @@ def run_acceptance(directory, selected, jobs, inject):
     results = {}
     for check in checks.values():
         try:
-            result = run_check(check, directory, tools, environment, jobs, inject)
+            result = run_check(check, directory, tools, environment, jobs, inject, codegen)
         except (OSError, ValueError) as error:
             result = {"check_id": check.name, "gate_ids": [f"A{n:02d}" for n in check.gates],
                       "status": "BLOCKED", "reason": str(error), "command": None}
@@ -257,7 +298,7 @@ def run_acceptance(directory, selected, jobs, inject):
     gates = []
     selected_gates = []
     for n in range(1, 25):
-        applicable = [(group, check) for group, suite in GROUPS.items()
+        applicable = [(group, check) for group, suite in groups.items()
                       for check in suite if n in check.gates]
         owning = {group for group, _ in applicable}
         future = next(((group, gates[n]) for group, gates in FUTURE.items() if n in gates), None)
@@ -282,8 +323,10 @@ def run_acceptance(directory, selected, jobs, inject):
               "candidate": identity, "environment": {"platform": platform.platform(),
               "libc": platform.libc_ver(), "python": platform.python_version(),
               "tools": tools, "problem": environment},
-              "model": {"profile": "production-v1", "fuel": "fuel-v1", "growth": "growth-v1",
-                        "stack": "stack-v1", "abi": "diagnostics-v1", "layout": "inline-per-instruction-v1"},
+              "model": {"profile": "production-v1",
+                        "fuel": "fuel-v1.2" if codegen in JOIN_LAYOUTS else "fuel-v1",
+                        "growth": "growth-v1", "stack": "stack-v1", "abi": "diagnostics-v1",
+                        "layout": JOIN_MARKERS.get(codegen, b"inline-per-instruction-v1").decode()},
               "injected_failure": inject}
     save_json(directory / "report.json", report)
     print(f"selection={selection_status} overall={overall} {directory / 'report.json'}", flush=True)
@@ -295,6 +338,7 @@ def main():
     parser.add_argument("--group", choices=GROUPS, action="append",
                         help="repeat to run several groups; default runs all gates")
     parser.add_argument("--out", type=Path, help="new directory for report and raw artifacts")
+    parser.add_argument("--codegen", choices=("p0", *JOIN_LAYOUTS), default="p0")
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
     parser.add_argument("--inject-failure", action="store_true",
                         help="run a negative control against the generated group")
@@ -313,7 +357,7 @@ def main():
             base.mkdir(parents=True, exist_ok=True)
             directory = Path(tempfile.mkdtemp(prefix="acceptance-", dir=base))
         os.environ["LC_ALL"] = "C"
-        return run_acceptance(directory, selected, args.jobs, args.inject_failure)
+        return run_acceptance(directory, selected, args.jobs, args.inject_failure, args.codegen)
     except (OSError, RuntimeError, ValueError) as error:
         print(f"acceptance setup error: {error}", file=sys.stderr)
         return 2

@@ -11,6 +11,10 @@ from integration.stack_pass import check as stack
 runtime = stack.runtime
 LAYOUTS = {"p0": "inline-per-instruction-v1", "p1": "p1-helper-v1",
            "p2": "p2-hybrid-loop-inline-sites21-v1", "p2-prefix": "p2-prefix-exact-v1"}
+JOIN_LAYOUTS = {"join-span": "join-span-debit-first-v1",
+                "join-span-cached": "join-span-packed-cache-v1",
+                "join-span-compact": "join-span-compact-v1",
+                "join-span-compact-v2": "join-span-compact-v2"}
 TRACE = """(module
   (memory 1 1)
   (global $trace (export "trace") (mut i32) (i32.const 0))
@@ -27,13 +31,13 @@ PREFIX = fr"""(module
     {"nop " * 15}))"""
 
 
-def build(source, layout, label, fuel, flags=(), *, memory_pages=1):
+def build(source, layout, label, fuel, flags=(), *, memory_pages=1, units=100000, depth=2):
     target = runtime.OUT / f"{label}-{layout}.wasm"
     manifest = target.with_suffix(".json")
     summary = runtime.run(f"build-{label}-{layout}", [
         "moonrun", stack.TOOL, source, "-o", target, "--report", manifest,
         "--codegen", layout, "--fuel", fuel,
-        "--max-stack-units", 100000, "--max-call-depth", 2,
+        "--max-stack-units", units, "--max-call-depth", depth,
         "--max-memory-pages", memory_pages, "--stack-layout", *flags,
     ], runtime.ok)
     runtime.run(f"validate-{label}-{layout}", ["wasm-tools", "validate", target], runtime.ok)
@@ -42,7 +46,7 @@ def build(source, layout, label, fuel, flags=(), *, memory_pages=1):
     doc = json.loads(manifest.read_bytes())
     assert doc["input_sha256"] == runtime.sha256(source)
     assert doc["output_sha256"] == runtime.sha256(target)
-    assert doc["instrumentation"]["codegen"] == LAYOUTS[layout]
+    assert doc["instrumentation"]["codegen"] == (LAYOUTS | JOIN_LAYOUTS)[layout]
     rows = [tuple(map(int, items)) for items in re.findall(
         r"stack function=(\d+).*? auxiliary=(\d+).*? A=(\d+) C=(\d+)", summary)]
     assert rows and all(actual <= common for _, _, actual, common in rows)

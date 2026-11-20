@@ -105,7 +105,7 @@ fn parse_fuel_option(name : String, raw : String) -> Result[Int64, String] {
 fn parse_args(raw_args : Array[String]) -> Result[InstrumentOptions, String] {
   let mut stack_layout = false
   let mut profile : @core.InputProfile? = None
-  let mut model_seen = false
+  let mut model : String? = None
   let mut codegen : @core.CodegenLayout? = None
   let mut input_path : String? = None
   let mut output_path : String? = None
@@ -196,17 +196,22 @@ fn parse_args(raw_args : Array[String]) -> Result[InstrumentOptions, String] {
               "p1" => Some(@core.P1)
               "p2" => Some(@core.P2)
               "p2-prefix" => Some(@core.P2Prefix)
+              "join-span" => Some(@core.JoinSpan)
+              "join-span-cached" => Some(@core.JoinSpanCached)
+              "join-span-compact" => Some(@core.JoinSpanCompact)
+              "join-span-compact-v2" => Some(@core.JoinSpanCompactV2)
               _ => return Err("unknown --codegen '\{value}'")
             }
           }
           "--cost-model" => {
-            if model_seen {
+            if model is Some(_) {
               return Err("duplicate --cost-model")
             }
-            if value != @core.fuel_v1_version {
+            if value != @core.fuel_v1_version &&
+              value != @core.JOIN_FUEL_VERSION {
               return Err("unknown --cost-model '\{value}'")
             }
-            model_seen = true
+            model = Some(value)
           }
           "--fuel" =>
             if fuel is Some(_) {
@@ -304,7 +309,18 @@ fn parse_args(raw_args : Array[String]) -> Result[InstrumentOptions, String] {
       )
   }
   let selected = profile.unwrap_or(@core.ProductionV1)
-  let codegen = codegen.unwrap_or(@core.P0)
+  let codegen = codegen.unwrap_or(
+    if model == Some(@core.JOIN_FUEL_VERSION) {
+      @core.JoinSpan
+    } else {
+      @core.P0
+    },
+  )
+  if model is Some(version) && version != codegen.fuel_model() {
+    return Err(
+      "--cost-model '\{version}' does not match --codegen fuel model '\{codegen.fuel_model()}'",
+    )
+  }
   if !(codegen is @core.P0) && !(selected is @core.ProductionV1) {
     return Err("shared or hybrid --codegen requires production-v1")
   }

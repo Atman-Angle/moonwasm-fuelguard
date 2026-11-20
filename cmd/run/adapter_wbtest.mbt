@@ -29,9 +29,17 @@ fn Session::scalar(self : Self, call : Invocation) -> Int64 raise {
 
 ///|
 test "one live JIT instance keeps fuel and closes its Store after a trap" {
-  for codegen in [
-    @instrument.P0, @instrument.P1, @instrument.P2, @instrument.P2Prefix,
-  ] {
+  for
+    codegen in [
+      @instrument.P0,
+      @instrument.P1,
+      @instrument.P2,
+      @instrument.P2Prefix,
+      @instrument.JoinSpan,
+      @instrument.JoinSpanCached,
+      @instrument.JoinSpanCompact,
+      @instrument.JoinSpanCompactV2,
+    ] {
     test_fuel_and_discard(codegen)
   }
 }
@@ -71,9 +79,17 @@ fn test_fuel_and_discard(codegen : @instrument.CodegenLayout) -> Unit raise {
 
 ///|
 test "actual guest import cannot reenter its active session" {
-  for codegen in [
-    @instrument.P0, @instrument.P1, @instrument.P2, @instrument.P2Prefix,
-  ] {
+  for
+    codegen in [
+      @instrument.P0,
+      @instrument.P1,
+      @instrument.P2,
+      @instrument.P2Prefix,
+      @instrument.JoinSpan,
+      @instrument.JoinSpanCached,
+      @instrument.JoinSpanCompact,
+      @instrument.JoinSpanCompactV2,
+    ] {
     test_reentry(codegen)
   }
 }
@@ -82,7 +98,7 @@ test "actual guest import cannot reenter its active session" {
 fn test_reentry(codegen : @instrument.CodegenLayout) -> Unit raise {
   check_environment()
   let module_ = generated_module(
-    "(module (import \"test\" \"reenter\" (func $callback)) (func (export \"inner\") (result i32) i32.const 42) (func (export \"outer\") (result i32) call $callback i32.const 7))",
+    "(module (import \"test\" \"reenter\" (func $callback)) (func (export \"inner\") (result i32) i32.const 42) (func (export \"outer\") (result i32) i32.const 1 if call $callback end i32.const 7))",
     100L,
     ["test.reenter"],
     codegen,
@@ -114,4 +130,38 @@ fn test_reentry(codegen : @instrument.CodegenLayout) -> Unit raise {
   assert_eq(session.scalar(outer), 7L)
   assert_eq(reentry_error.val, "host error: reentrant invocation rejected")
   assert_eq(session.scalar(inner), 42L)
+}
+
+///|
+test "join layouts keep startup and subsequent invocation fuel in one JIT instance" {
+  check_environment()
+  for
+    codegen in [
+      @instrument.JoinSpan,
+      @instrument.JoinSpanCached,
+      @instrument.JoinSpanCompact,
+      @instrument.JoinSpanCompactV2,
+    ] {
+    let module_ = generated_module(
+      "(module (func $boot i32.const 1 if nop end) (start $boot) (func (export \"step\") (result i32) i32.const 1 if nop end i32.const 17))",
+      11L,
+      [],
+      codegen,
+    )
+    let call = invocation(module_, "step", [])
+    let linker = @runtime.Linker::Linker()
+    let store = linker.get_store()
+    let session = open_session(module_, linker, artifact_diagnostics(module_))
+    defer session.close()
+    ignore(session.initialize(module_.start, None, None))
+    assert_eq(session.scalar(call), 17L)
+    assert_eq(session.scalar(call), 17L)
+    let trapped = try session.invoke(call, None, None) catch {
+      RunError(error) => error.describe()
+    } noraise {
+      _ => fail("core start and two invocations consume the entire budget")
+    }
+    assert_eq(trapped, "resource-trap code=1 site=6: fuel exhausted")
+    assert_true(store.is_closed())
+  }
 }

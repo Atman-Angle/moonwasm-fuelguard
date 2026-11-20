@@ -5,6 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from integration.fuel_oracle.oracle import Site, evaluate
+from integration.p1.check import JOIN_LAYOUTS
 from integration.policy.check import HEADER, code_body, section
 from integration.stack_pass import check as stack
 
@@ -21,7 +22,10 @@ def instrument(name, source, **kwargs):
     target, caps = stack.instrument(name, source, **kwargs)
     summary = (OUT / f"instrument-{name}.stdout").read_text()
     assert "passes: FuelPass, GrowthPass, StackPass" in summary
-    assert "profile: production-v1" in summary and MARKER in target.read_bytes()
+    marker = (b"production-v1|fuel-v1.2|diagnostics-v1|metering=join-span"
+              b"|growth=growth-v1|stack=stack-v1|codegen=" +
+              JOIN_LAYOUTS[stack.CODEGEN].encode()) if stack.CODEGEN in JOIN_LAYOUTS else MARKER
+    assert "profile: production-v1" in summary and marker in target.read_bytes()
     assert runtime.sha256(source) == original
     return target, caps
 
@@ -73,7 +77,7 @@ def combined_growth():
     after = stack.print_wasm("combined-complete", complete)
     select_imports = lambda wat: [line.strip() for line in wat.splitlines() if '(import ' in line]
     assert len(select_imports(before)) == 2 and select_imports(before) == select_imports(after)
-    offset = int(stack.CODEGEN == "p1")
+    offset = stack.charge_helper_offset()
     assert f'(start {7 + offset})' in after and f'(export "run" (func {8 + offset}))' in after
     assert '(export "memory" (memory 0))' in after and '(export "phase" (global $phase))' in after
     assert '(data (;0;) (i32.const 0) "Z")' in after
@@ -278,7 +282,7 @@ def invalid_input():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--codegen", choices=("p0", "p1", "p2"), default="p0")
+    parser.add_argument("--codegen", choices=("p0", "p1", "p2", *JOIN_LAYOUTS), default="p0")
     stack.CODEGEN = parser.parse_args().codegen
     runtime.OUT = stack.OUT = OUT
     OUT.mkdir(parents=True, exist_ok=True)
@@ -292,7 +296,11 @@ def main():
     stack.build_instrument("build")
     source, complete, flags = combined_growth()
     bulk()
-    control_flow()
+    if stack.CODEGEN not in JOIN_LAYOUTS:
+        control_flow()
+    else:
+        from integration.fuel_cache.oracle_cases import structural
+        structural()
     migration_and_determinism(source, complete, flags)
     invalid_input()
     stack.workloads()

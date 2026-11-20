@@ -154,10 +154,11 @@ static void close_instance(instance_t *instance) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 11 || argc > 13) {
-        fail("expected SCHEDULE WINDOW BATCH WASI ENTRY RETURN STDOUT and 3 to 5 modules");
+    enum { module_arg = 8, max_variants = 9 };
+    if (argc < module_arg + 3 || argc > module_arg + max_variants) {
+        fail("expected SCHEDULE WINDOW BATCH WASI ENTRY RETURN STDOUT and 3 to 9 modules");
     }
-    const size_t variants = (size_t)(argc - 8);
+    const size_t variants = (size_t)(argc - module_arg);
     wasm_byte_vec_t schedule = read_bytes(argv[1]);
     options_t opts = {
         .hot = strcmp(argv[2], "hot") == 0,
@@ -183,11 +184,11 @@ int main(int argc, char **argv) {
         check(wasmtime_linker_define_wasi(linker), NULL);
     }
 
-    wasmtime_module_t *modules[5];
-    instance_t hot[5];
+    wasmtime_module_t *modules[max_variants];
+    instance_t hot[max_variants];
     for (size_t index = 0; index < variants; index++) {
         uint64_t load = now();
-        wasm_byte_vec_t bytes = read_bytes(argv[8 + index]);
+        wasm_byte_vec_t bytes = read_bytes(argv[module_arg + index]);
         uint64_t compile = now();
         check(wasmtime_module_new(engine, (const uint8_t *)bytes.data, bytes.size, &modules[index]), NULL);
         uint64_t ready = now();

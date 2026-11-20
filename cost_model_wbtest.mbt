@@ -2,22 +2,9 @@
 test "fuel-v1 distinguishes weights, boundaries and unsupported opcodes" {
   assert_eq(fuel_v1_version, "fuel-v1")
   let rejected = [
-    "v128.load",
-    "v128.store",
-    "v128.and",
-    "v128.or",
-    "v128.any_true",
-    "i8x16.eq",
-    "i8x16.all_true",
-    "i8x16.shuffle",
-    "i16x8.splat",
-    "i16x8.eq",
-    "i16x8.sub",
-    "i16x8.le_u",
-    "i16x8.lt_u",
-    "i16x8.bitmask",
-    "i32x4.extract_lane",
-    "i64x2.extract_lane",
+    "v128.load", "v128.store", "v128.and", "v128.or", "v128.any_true", "i8x16.eq",
+    "i8x16.all_true", "i8x16.shuffle", "i16x8.splat", "i16x8.eq", "i16x8.sub", "i16x8.le_u",
+    "i16x8.lt_u", "i16x8.bitmask", "i32x4.extract_lane", "i64x2.extract_lane",
   ]
   for opcode in rejected {
     assert_true(fuel_v1_rule(opcode) is None)
@@ -83,6 +70,10 @@ test "dynamic charge emits a same-site Fuel trap before overflowing math" {
       trap_site_global: site,
       charge_helper: None,
       prefix_failure: None,
+      join_failure: None,
+      join_shared: None,
+      compact_join: false,
+      coalesce_join_publications: false,
     },
     @lib.LocalIdx::new(0U),
     length,

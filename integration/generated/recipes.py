@@ -1,10 +1,13 @@
 """Deterministic, typed WebAssembly recipes and independent expected behavior."""
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 VERSION = "fuelguard-generated-v1"
 SEED = 170026
+JOIN_VERSION = "fuelguard-generated-v2"
+JOIN_SEED = 270019
+JOIN_LAYOUTS = ("join-span", "join-span-cached", "join-span-compact", "join-span-compact-v2")
 COUNT = 10_000
 CAPS = {"stack_units": 100_000, "call_depth": 64, "memory_pages": 2, "table_elements": 2}
 FUEL = 100_000
@@ -18,6 +21,7 @@ class Trial:
     code: int | None = None
     site: int | None = None
     prefix: int | None = None
+    protected_prefix: int | None = None
 
 
 def signed32(value):
@@ -133,6 +137,33 @@ def fuel_limit(salt, n, mutated):
                  (("i32", signed32(expected)),), fuel=3, code=1, site=4, prefix=salt)
 
 
+def joined_barriers(salt, n, mutated):
+    # The store and global write must both be suppressed when the final
+    # load cannot be paid. Vary the address and whether the budget is exact.
+    cost = 12
+    return Trial(f"""(module (memory 1 2)
+      (global $trace (export "trace") (mut i32) (i32.const 0))
+      (func (export "run") (result i32)
+        i32.const {salt} global.set $trace
+        i32.const {n} i32.const {salt} i32.store align=1
+        i32.const {n} i32.load align=1))""",
+                 (("i32", salt),), fuel=cost if mutated else cost - 1,
+                 code=None if mutated else 1, site=None if mutated else 8,
+                 prefix=salt)
+
+
+def joined_else(salt, n, mutated):
+    # Then terminates. Only the explicit else can fall through to i32.add.
+    return Trial(f"""(module
+      (func (export "run") (result i32)
+        i32.const {int(mutated)}
+        if (result i32) i32.const {salt} return
+        else i32.const {salt + n} end
+        i32.const {n} i32.add))""",
+                 (("i32", salt if mutated else salt + 2 * n),), fuel=4,
+                 code=None if mutated else 1, site=None if mutated else 8)
+
+
 def memory_limit(salt, n, mutated):
     delta = -1 if mutated else 2 + n
     return Trial(f"""(module (memory 1 2) (global $trace (export "trace") (mut i32) (i32.const 0))
@@ -153,6 +184,7 @@ def table_limit(salt, n, mutated):
 # S25: the simd family moved to rejection cases (production-v1 refuses SIMD).
 FAMILIES = (scalar, branch, loop, direct, indirect, bulk, extern, fuel_limit,
             memory_limit, table_limit)
+JOIN_FAMILIES = FAMILIES + (joined_barriers, joined_else)
 
 
 @dataclass(frozen=True)
@@ -168,17 +200,22 @@ class Recipe:
     def case_id(self):
         return f"g{self.index:05d}"
 
-    def trial(self):
-        return next(fn for fn in FAMILIES if fn.__name__ == self.family)(
+    def trial(self, codegen="p0"):
+        trial = next(fn for fn in JOIN_FAMILIES if fn.__name__ == self.family)(
             self.salt, self.size, self.mutated)
+        if codegen in JOIN_LAYOUTS and self.family in ("fuel_limit", "joined_barriers"):
+            # An unaffordable span executes no source side effects.
+            return replace(trial, protected_prefix=0 if trial.code else trial.prefix)
+        return trial
 
 
-def generate(seed, index):
+def generate(seed, index, codegen="p0"):
     if not 0 <= index < COUNT:
         raise ValueError(f"index must be in [0, {COUNT})")
     seed_bytes = str(seed).encode("ascii")
     key = int.from_bytes(hashlib.sha256(seed_bytes).digest()[:4], "little") & 0x3fffffff
     salt = key ^ (index * 65537)
     shape = hashlib.sha256(f"{seed}:{index}".encode("ascii")).digest()[0]
-    return Recipe(seed, index, FAMILIES[index % len(FAMILIES)].__name__,
-                  salt, 2 + shape % 6, bool(index // len(FAMILIES) % 2))
+    families = JOIN_FAMILIES if codegen in JOIN_LAYOUTS else FAMILIES
+    return Recipe(seed, index, families[index % len(families)].__name__,
+                  salt, 2 + shape % 6, bool(index // len(families) % 2))

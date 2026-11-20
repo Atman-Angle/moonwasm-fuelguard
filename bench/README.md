@@ -85,6 +85,85 @@ python3 -B bench/summarize.py _build/s20-benchmark --out _build/s20-report.json
 five warm-ups, frozen cases, budgets and windows. The replay report marks the
 pilot and does not use it for default selection.
 
+## S26 join-span pilot
+
+`--compare-join-span` interleaves `original`, `p2-prefix`, and `join-span`
+on the S25 SIMD-free corpus with the same 30 × 3 protocol. The report includes
+the F1 wasmoon hot median ratio and a span-length distribution for each
+application and source function. Its S26 threshold is 2.2×.
+See the [fuel-v1.2 boundary table](../docs/implementation/fuel-v1.2.md).
+
+```bash
+LC_ALL=C python3 -B bench/run.py --compare-join-span --out _build/s26-pilot \
+  --host-record _build/host.json --wasmtime-c-api /path/to/wasmtime-v50.0.0-x86_64-linux-c-api
+python3 -B bench/summarize.py _build/s26-pilot --out _build/s26-report.json
+```
+
+`--compare-join-cached` uses the same tuning corpus, 30 × 3 sampling, and
+threshold, with `join-span-cached` added alongside the original, `p2-prefix`,
+and the frozen `join-span`. Archive it separately from the S26 baseline.
+During replay the two fuel-v1.2 layouts must have identical instruction sites
+and span boundaries.
+
+## S28 compact layout pilot
+
+`--compare-join-compact` compares the compact layout, `join-span-cached`
+and the original on the same tuning inputs. Add `--build-only` to record the
+three construction scales, validate the encoded bytes and verify the manifests
+before running a separate timing comparison. S28 interleaves consecutive
+construction snapshots so each step has same-process before/after samples.
+
+```bash
+LC_ALL=C python3 -B bench/s28.py _build/s28/step2 _build/s28/step3 \
+  --host-record _build/host-live.json --out _build/s28/new-pair > _build/s28/new-pair-report.json
+LC_ALL=C python3 -B bench/s28.py _build/s28/step2 _build/s28/step3 \
+  --out _build/s28/new-pair --replay > _build/s28/new-pair-replay.json
+```
+
+For the first step, select the left-hand control with `--before-layout
+join-span-cached`. The script checks both construction ledgers, freezes the
+workers and exact artifact bytes for each pair, and replays the schedules and
+transcripts. Capture the Windows host record immediately before live timing.
+The paired run records and checks the host, Linux CPU and clock, affinity and
+stack limit. Replay keeps the archived directory names. The report records
+lifecycle and hot medians and p95s. An application hot median ratio whose
+paired 95% lower bound exceeds 1.02 is a detected rollback signal. An interval
+that spans 1.02 is inconclusive. Formal A17 remains a separate gate.
+
+Pass `--frozen-workers /path/to/archived-run` to run with the exact engine
+binaries from its ledger. The corpus and Wasmtime library must match. The
+archive's environment record and each worker hash are verified during replay.
+
+`--compare-join-compact-v2` interleaves the original, `join-span-compact`
+and `join-span-compact-v2` using the same tuning inputs and 30 × 3 pilot.
+It records the three construction scales and reports A19 and A20 for both
+layouts. Formal A17 and default selection require the release procedure in
+[the acceptance plan](../docs/09_验证与验收计划.md).
+
+## S29 formal layout comparison
+
+`--compare-s29` interleaves the original, Fuel-only P0, full P0/P1/P2,
+`p2-prefix`, and all three join-span layouts in every process. It uses the
+S25 tuning corpus, the S26 environment lock and the formal 300 × 3 protocol.
+The two workers are rebuilt with nine-module capacity. Supplemental runs
+reuse the initial run's exact binaries and Wasm artifacts.
+
+```bash
+python3 -B bench/run.py --compare-s29 --out _build/s29/initial \
+  --s26-environment /path/to/s26-pilot-final/environment.json \
+  --host-record _build/host-live.json --wasmtime-c-api /path/to/wasmtime-c-api
+python3 -B bench/summarize.py _build/s29/initial --out _build/s29/initial-report.json
+```
+
+For a supplemental run, pass `--append-to INITIAL [SUPPLEMENT ...]` with the
+previous directories in order. It measures the preceding report's
+`borderline_cells`, including every application in any borderline
+geometric-mean window. If passing explicit `--cell ENGINE CASE WINDOW` flags,
+cover that whole list. Replay the run directories in order to include every
+observation. The report includes A17–A20 by layout and retains the A16 checks
+and the two model-specific A18 boundary suites.
+See [S29](../docs/evidence/S29.md) for the selection decision and archive hashes.
+
 ## Windows and statistics
 
 The wasmoon worker reuses a verified native artifact. Wasmtime reuses

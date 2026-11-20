@@ -54,6 +54,9 @@ fn append_charge(
 
 ///|
 fn charge_helper_definition(state : FuelState) -> (@lib.RecType, @lib.Func) {
+  if state.join_failure is Some(_) {
+    return join_failure_definition(state)
+  }
   if state.prefix_failure is Some(_) {
     return prefix_failure_definition(state)
   }
@@ -85,9 +88,18 @@ fn rewrite_expr(
   temp_local : @lib.LocalIdx,
   site_id : Ref[Int32],
   dynamic_locals : DynamicLocals?,
+  join_span_at : (Int32) -> JoinSpan?,
+  cache~ : @lib.LocalIdx? = None,
+  depth~ : Int32 = 0,
 ) -> Result[@lib.Expr, InstrumentError] {
   let @lib.Expr(instructions) = body
   let out : Array[@lib.Instruction] = []
+  if depth == 0 && cache is Some(balance_local) {
+    reload_join_balance(out, state, balance_local)
+  }
+  // At nested entries and structured joins, different predecessors may
+  // leave different published balances. Require a checkpoint before reuse.
+  let mut balance_dirty = depth != 0
   let mut covered_until = 0
   for index, instruction in instructions {
     let key = instruction_key(instruction)
@@ -97,7 +109,12 @@ fn rewrite_expr(
     let cost = rule.base
     if cost > 0L {
       site_id.val += 1
-      if state.prefix_failure is Some(helper) {
+      if state.join_failure is Some(helper) {
+        if join_span_at(site_id.val) is Some(span) {
+          append_join_charge(out, state, helper, site_id.val, span, cache~)
+          balance_dirty = true
+        }
+      } else if state.prefix_failure is Some(helper) {
         if index >= covered_until {
           let (end, prefix, total) = prefix_charge_span(
             instructions, index, rule,
@@ -127,7 +144,16 @@ fn rewrite_expr(
         @lib.Instruction::block(
           block_type,
           match
-            rewrite_expr(child, state, temp_local, site_id, dynamic_locals) {
+            rewrite_expr(
+              child,
+              state,
+              temp_local,
+              site_id,
+              dynamic_locals,
+              join_span_at,
+              cache~,
+              depth=depth + 1,
+            ) {
             Ok(value) => value
             Err(error) => return Err(error)
           },
@@ -136,7 +162,16 @@ fn rewrite_expr(
         @lib.Instruction::loop_(
           block_type,
           match
-            rewrite_expr(child, state, temp_local, site_id, dynamic_locals) {
+            rewrite_expr(
+              child,
+              state,
+              temp_local,
+              site_id,
+              dynamic_locals,
+              join_span_at,
+              cache~,
+              depth=depth + 1,
+            ) {
             Ok(value) => value
             Err(error) => return Err(error)
           },
@@ -149,6 +184,9 @@ fn rewrite_expr(
             temp_local,
             site_id,
             dynamic_locals,
+            join_span_at,
+            cache~,
+            depth=depth + 1,
           ) {
           Ok(@lib.Expr(value)) => value
           Err(error) => return Err(error)
@@ -162,6 +200,9 @@ fn rewrite_expr(
                 temp_local,
                 site_id,
                 dynamic_locals,
+                join_span_at,
+                cache~,
+                depth=depth + 1,
               ) {
               Ok(@lib.Expr(result)) => Some(result)
               Err(error) => return Err(error)
@@ -172,7 +213,16 @@ fn rewrite_expr(
       }
       @lib.Try(block_type, child, catches, delegate) => {
         let body_out = match
-          rewrite_expr(child, state, temp_local, site_id, dynamic_locals) {
+          rewrite_expr(
+            child,
+            state,
+            temp_local,
+            site_id,
+            dynamic_locals,
+            join_span_at,
+            cache~,
+            depth=depth + 1,
+          ) {
           Ok(value) => value
           Err(error) => return Err(error)
         }
@@ -182,7 +232,14 @@ fn rewrite_expr(
             @lib.LegacyCatch(tag, catch_body) => {
               let value = match
                 rewrite_expr(
-                  catch_body, state, temp_local, site_id, dynamic_locals,
+                  catch_body,
+                  state,
+                  temp_local,
+                  site_id,
+                  dynamic_locals,
+                  join_span_at,
+                  cache~,
+                  depth=depth + 1,
                 ) {
                 Ok(value) => value
                 Err(error) => return Err(error)
@@ -192,7 +249,14 @@ fn rewrite_expr(
             @lib.LegacyCatchAll(catch_body) => {
               let value = match
                 rewrite_expr(
-                  catch_body, state, temp_local, site_id, dynamic_locals,
+                  catch_body,
+                  state,
+                  temp_local,
+                  site_id,
+                  dynamic_locals,
+                  join_span_at,
+                  cache~,
+                  depth=depth + 1,
                 ) {
                 Ok(value) => value
                 Err(error) => return Err(error)
@@ -208,12 +272,29 @@ fn rewrite_expr(
           block_type,
           catches,
           match
-            rewrite_expr(child, state, temp_local, site_id, dynamic_locals) {
+            rewrite_expr(
+              child,
+              state,
+              temp_local,
+              site_id,
+              dynamic_locals,
+              join_span_at,
+              cache~,
+              depth=depth + 1,
+            ) {
             Ok(value) => value
             Err(error) => return Err(error)
           },
         )
       _ => instruction
+    }
+    if instruction
+      is (@lib.Block(_, _)
+      | @lib.Loop(_, _)
+      | @lib.If(_, _, _)
+      | @lib.Try(_, _, _, _)
+      | @lib.TryTable(_, _, _)) {
+      balance_dirty = true
     }
     if rule.per_unit > 0L {
       guard dynamic_locals is Some(locals) && dynamic_key_is_supported(key) else {
@@ -229,8 +310,24 @@ fn rewrite_expr(
         site_id.val,
       )
     } else {
+      if cache is Some(balance_local) &&
+        (!state.coalesce_join_publications || balance_dirty) &&
+        join_cache_checkpoint(instruction, key, rule, depth) {
+        publish_join_balance(out, state, balance_local)
+        balance_dirty = false
+      }
       out.push(rewritten)
+      if cache is Some(balance_local) &&
+        instruction is (@lib.Call(_) | @lib.CallIndirect(_, _)) {
+        reload_join_balance(out, state, balance_local)
+        balance_dirty = false
+      }
     }
+  }
+  if depth == 0 &&
+    cache is Some(balance_local) &&
+    (!state.coalesce_join_publications || balance_dirty) {
+    publish_join_balance(out, state, balance_local)
   }
   Ok(@lib.Expr::new(out))
 }
@@ -243,6 +340,8 @@ priv struct FuelFunctionPlan {
   site_start : Int32
   site_end : Int32
   shared_charge : Bool
+  join_spans : Array[JoinSpan?]
+  cache : @lib.LocalIdx?
 }
 
 ///|
@@ -254,11 +353,21 @@ const HYBRID_MIN_SITES : Int32 = 21
 fn plan_fuel(
   semantic : SemanticPlan,
   stack_sites : StackSites?,
+  source : @lib.Module,
   codegen~ : CodegenLayout = P0,
 ) -> Array[FuelFunctionPlan] {
   let mut next_site = 0
   let functions = []
-  for facts in semantic.functions {
+  let bodies = match source.code_sec {
+    Some(@lib.CodeSec(bodies)) => bodies
+    None => []
+  }
+  let hot = if codegen.uses_compact_join() && stack_sites is Some(sites) {
+    join_hot_functions(source, semantic, sites)
+  } else {
+    []
+  }
+  for i, facts in semantic.functions {
     let site_start = match stack_sites {
       Some(plan) => plan.starts[facts.function_index]
       None => next_site
@@ -271,15 +380,23 @@ fn plan_fuel(
     }
     let scratch_index = facts.parameter_count + facts.local_count
     let shared_charge = match codegen {
-      P0 | P2Prefix => false
+      P0 | P2Prefix | JoinSpan | JoinSpanCached => false
+      JoinSpanCompact | JoinSpanCompactV2 =>
+        hot.get(facts.function_index) == Some(false) && next_site > site_start
       P1 => true
       P2 => facts.loop_count == 0 && next_site - site_start >= HYBRID_MIN_SITES
     }
-    let appended_locals = if shared_charge { [] } else { [@lib.ValType::i64()] }
+    let dynamic = facts.instructions.any(fn(item) {
+      dynamic_key_is_supported(item.key)
+    })
+    let needs_scratch = if codegen.uses_join_spans() {
+      dynamic
+    } else {
+      !shared_charge
+    }
+    let appended_locals = if needs_scratch { [@lib.ValType::i64()] } else { [] }
     let dynamic_index = scratch_index + appended_locals.length()
-    let dynamic_locals = if facts.instructions.any(fn(item) {
-        dynamic_key_is_supported(item.key)
-      }) {
+    let dynamic_locals = if dynamic {
       appended_locals.push(@lib.ValType::i32())
       appended_locals.push(@lib.ValType::i64())
       Some({
@@ -291,6 +408,30 @@ fn plan_fuel(
     } else {
       None
     }
+    let join_spans = if codegen.uses_join_spans() {
+      let @lib.Func(_, body) = bodies[i]
+      plan_join_spans(body, next_site - site_start)
+    } else {
+      []
+    }
+    // Dynamic templates can observe the global even without an original call.
+    let cache = if codegen.uses_packed_stack() &&
+      !shared_charge &&
+      join_spans.fold(init=0, fn(n, span) {
+        if span is Some(_) {
+          n + 1
+        } else {
+          n
+        }
+      }) >=
+      2 &&
+      !facts.instructions.any(fn(item) { item.dynamic }) {
+      let index = scratch_index + appended_locals.length()
+      appended_locals.push(@lib.ValType::i64())
+      Some(@lib.LocalIdx::new(index.reinterpret_as_uint()))
+    } else {
+      None
+    }
     functions.push({
       scratch_index,
       appended_locals,
@@ -298,6 +439,8 @@ fn plan_fuel(
       site_start,
       site_end: next_site,
       shared_charge,
+      join_spans,
+      cache,
     })
   }
   functions
@@ -310,6 +453,7 @@ fn emit_fuel(
   plan : Array[FuelFunctionPlan],
   site_count : Int32,
   charge_helper~ : @lib.FuncIdx? = None,
+  join_shared~ : @lib.FuncIdx? = None,
   codegen~ : CodegenLayout = P0,
   stage~ : (String) -> Unit = fn(_) { () },
 ) -> Result[(FuelState, String), InstrumentError] {
@@ -317,10 +461,17 @@ fn emit_fuel(
     Ok(value) => value
     Err(error) => return Err(error)
   }
-  let state = if codegen is P2Prefix {
-    { ..state, prefix_failure: charge_helper, }
-  } else {
-    { ..state, charge_helper, }
+  let state = match codegen {
+    JoinSpan | JoinSpanCached | JoinSpanCompact | JoinSpanCompactV2 =>
+      {
+        ..state,
+        join_failure: charge_helper,
+        join_shared,
+        compact_join: codegen.uses_compact_join(),
+        coalesce_join_publications: codegen is JoinSpanCompactV2,
+      }
+    P2Prefix => { ..state, prefix_failure: charge_helper, }
+    _ => { ..state, charge_helper, }
   }
   stage("fuel_rewrite")
   let functions = match wasm_module.code_sec {
@@ -333,7 +484,7 @@ fn emit_fuel(
     let function_state = if function_plan.shared_charge {
       state
     } else {
-      { ..state, charge_helper: None, }
+      { ..state, charge_helper: None, join_shared: None, }
     }
     let site_id = Ref(function_plan.site_start)
     let @lib.Func(locals, body) = function
@@ -348,6 +499,10 @@ fn emit_fuel(
         @lib.LocalIdx::new(function_plan.scratch_index.reinterpret_as_uint()),
         site_id,
         function_plan.dynamic_locals,
+        fn(site) {
+          function_plan.join_spans[site - function_plan.site_start - 1]
+        },
+        cache=function_plan.cache,
       ) {
       Ok(value) => value
       Err(error) => return Err(error)
@@ -377,6 +532,12 @@ fn emit_fuel(
     signatures.push(@lib.TypeIdx::new(types.length().reinterpret_as_uint()))
     types.push(signature)
     rewritten.push(definition)
+    if join_shared is Some(_) {
+      let (signature, definition) = join_shared_definition(state)
+      signatures.push(@lib.TypeIdx::new(types.length().reinterpret_as_uint()))
+      types.push(signature)
+      rewritten.push(definition)
+    }
     output
     .with_type_sec(@lib.TypeSec::new(types))
     .with_func_sec(@lib.FuncSec::new(signatures))
@@ -387,7 +548,15 @@ fn emit_fuel(
   stage("validate_fuel")
   match validate_wasm(output, "FuelPass") {
     Ok(_) => {
-      let mode = if codegen is P2Prefix {
+      let mode = if codegen is JoinSpanCompactV2 {
+        "join-span-compact-v2-i64"
+      } else if codegen is JoinSpanCompact {
+        "join-span-compact-i64"
+      } else if codegen is JoinSpanCached {
+        "join-span-cached-i64"
+      } else if codegen is JoinSpan {
+        "join-span-i64"
+      } else if codegen is P2Prefix {
         "P2-prefix-i64"
       } else if codegen is P2 {
         "P2-i64"
@@ -396,7 +565,7 @@ fn emit_fuel(
       } else {
         "P0-i64"
       }
-      let note = "fuel: version=\{fuel_v1_version} mode=\{mode} budget=\{config.budget()} functions=\{defined_function_count(wasm_module)} sites=\{site_count} loops=\{count_loops(wasm_module)}"
+      let note = "fuel: version=\{codegen.fuel_model()} mode=\{mode} budget=\{config.budget()} functions=\{defined_function_count(wasm_module)} sites=\{site_count} loops=\{count_loops(wasm_module)}"
       Ok(({ ..state, wasm_module: output, }, note))
     }
     Err(error) => Err(error)
