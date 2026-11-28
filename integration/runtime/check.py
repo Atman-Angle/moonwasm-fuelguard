@@ -158,7 +158,7 @@ def main():
     for name, version in VERSIONS.items():
         executable = shutil.which(name)
         if executable is None:
-            raise SystemExit(f"missing {name} {version}; see integration/runtime/README.md")
+            raise SystemExit(f"missing {name} {version}; see docs/verification.md")
         artifact(name, executable)
         run(f"version-{name}", [executable, "--version"], lambda code, out, err:
             code == 0 and re.search(rf"(?<![\d.]){re.escape(version)}(?![\d.])", out + err))

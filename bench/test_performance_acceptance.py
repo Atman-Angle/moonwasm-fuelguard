@@ -194,7 +194,7 @@ class AcceptanceTests(unittest.TestCase):
         write_json(path / "environment.json", dict(
             performance_scope=scope, variants=evidence.FUEL_V2_VARIANTS, head="test", source={"src": "test"},
             dataset_sha256=sha256(dataset_path), configuration_sha256=evidence.configuration_digest(dataset),
-            proposal_sha256="proposal", smoke=False, build_only=False, cells=None, append_of=None,
+            public_document_sha256="readme", smoke=False, build_only=False, cells=None, append_of=None,
             candidate_lock_sha256=sha256(lock) if lock else None, start_utc_ns=time.time_ns(),
             binaries={name: sha256(worker) for name, worker in workers.items()}, tools={},
             python_sha256="python", wasmtime_lib_sha256=sha256(lib)))

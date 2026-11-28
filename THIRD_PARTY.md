@@ -33,12 +33,20 @@ manifests. The shared upstream license is in the
 [wasmoon repository](https://github.com/Milky2018/wasmoon/blob/main/LICENSE).
 The wasmoon archive also carries `wasi_http/wit/LICENSE.md`.
 
-The local Mooncakes source ZIP contains FuelGuard sources, its license and
-notices, the starshine compatibility diff, and the applicable source-package
-notices for the checked-in WebAssembly fixtures. The fixed MoonBit RC core
+The FuelGuard source package includes the project license and applicable
+source-package notices for the checked-in WebAssembly fixtures. The MoonBit core
 files are `docs/licenses/moonbit-core-NOTICE.txt` and
 `docs/licenses/moonbit-core-LICENSE.txt`. The pinned starshine source-package
 files are `docs/licenses/starshine-0.3.0-LICENSE.txt` and
 `docs/licenses/starshine-0.3.0-NOTICE.txt`. The package manager obtains the
 third-party archives separately, so those copies do not replace the complete
 dependency archives.
+
+## Design references
+
+FuelGuard references instrumentation and runtime design ideas from
+[wasm-instrument](https://github.com/paritytech/wasm-instrument) (MIT or Apache-2.0),
+[Binaryen](https://github.com/WebAssembly/binaryen) (Apache-2.0),
+[Wasmtime](https://github.com/bytecodealliance/wasmtime) (Apache-2.0 with LLVM exception),
+and [Wasmer](https://github.com/wasmerio/wasmer) (MIT). FuelGuard implements
+its instrumentation passes in MoonBit.

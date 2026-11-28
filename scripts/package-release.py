@@ -12,11 +12,24 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 TREES = {"bench", "cmd", "docs", "fixtures", "integration", "runner", "scripts"}
-ROOT_FILES = {"AGENTS.md", "CONTEXT.md", "LICENSE", "NOTICE", "README.md",
-              "THIRD_PARTY.md", "moon.mod", "moon.pkg", "pkg.generated.mbti"}
+ROOT_FILES = {"LICENSE", "NOTICE", "README.md", "THIRD_PARTY.md",
+              "moon.mod", "moon.pkg", "pkg.generated.mbti"}
+PUBLIC_DOCS = {
+    "docs/benchmarks.md",
+    "docs/fuel-v2.md",
+    "docs/fuel-v2.sha256",
+    "docs/manifest-v2.md",
+    "docs/migration.md",
+    "docs/support-matrix.md",
+    "docs/verification.md",
+    "docs/licenses/moonbit-core-LICENSE.txt",
+    "docs/licenses/moonbit-core-NOTICE.txt",
+    "docs/licenses/starshine-0.3.0-LICENSE.txt",
+    "docs/licenses/starshine-0.3.0-NOTICE.txt",
+}
 REQUIRED = {"LICENSE", "NOTICE", "THIRD_PARTY.md", "moon.mod", "moon.pkg",
             "cmd/instrument/moon.pkg", "cmd/run/moon.mod", "scripts/fuelguard-instrument",
-            "scripts/prepare-dependencies.py", "docs/04_项目申报书_v2.md"}
+            "scripts/prepare-dependencies.py", "README.md"} | PUBLIC_DOCS
 EXCLUDED = {"_build", "target", "__pycache__", ".git", ".mooncakes", ".moonagent"}
 
 
@@ -31,6 +44,8 @@ def stage_sources(stage):
     for name in sorted(set(names.decode("utf-8").split("\0")) - {""}):
         path = Path(name)
         if EXCLUDED.intersection(path.parts) or path.name in {"64", "trace.json"}:
+            continue
+        if path.parts[0] == "docs" and name not in PUBLIC_DOCS:
             continue
         if path.parts[0] not in TREES and name not in ROOT_FILES and not (
                 len(path.parts) == 1 and path.suffix == ".mbt"):

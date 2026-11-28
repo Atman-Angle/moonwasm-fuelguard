@@ -171,7 +171,7 @@ def main():
     for tool, version in runtime.VERSIONS.items():
         path = shutil.which(tool)
         if path is None:
-            raise SystemExit(f"missing {tool} {version}; see integration/runtime/README.md")
+            raise SystemExit(f"missing {tool} {version}; see docs/verification.md")
         runtime.artifact(tool, path)
         runtime.run(f"version-{tool}", [tool, "--version"],
                     lambda code, out, err: code == 0 and version in out + err)

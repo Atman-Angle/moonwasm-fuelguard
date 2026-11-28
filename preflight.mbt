@@ -244,7 +244,7 @@ fn InputReader::expr(
             )
         }
       0xfd =>
-        // S25: production-v1 refuses every SIMD opcode (docs/04 scope).
+        // Production-v1 refuses every SIMD opcode.
         match self.uleb() {
           sub if sub >= 256U =>
             raise Refused(UnsupportedFeature("relaxed SIMD opcode \{sub}"))

@@ -17,7 +17,7 @@ from pathlib import Path
 
 from dataset import (A17_HOLDOUT_MANIFEST, A17_HOLDOUT_SHA256, BENCH, DATASET_SHA256,
                      MANIFEST, ROOT, build_scale, check_start, sha256, write_json)
-from performance_evidence import (FROZEN_BINARIES, FROZEN_LAYOUT, FUEL_V2_VARIANTS, PROPOSAL, cases_for,
+from performance_evidence import (FROZEN_BINARIES, FROZEN_LAYOUT, FUEL_V2_VARIANTS, PUBLIC_DOCUMENT, cases_for,
                                   configuration_digest, evidence_scope, json_digest, size_status,
                                   source_hashes, timing_protocol, verify_candidate_lock,
                                   verify_holdout_run)
@@ -191,7 +191,7 @@ def check_s29_sampling_source(initial, supplemental):
 
 def lock_run(run, data, binaries, lib, host_record, smoke, append_of, build_only, variants, cells,
              prior_supplements, source_revision, *, scope, candidate_lock_sha256, source,
-             proposal_sha256, manifest):
+             public_document_sha256, manifest):
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise RuntimeError("benchmark requires Linux x86_64")
     host = json.loads(host_record.read_bytes())
@@ -245,7 +245,7 @@ def lock_run(run, data, binaries, lib, host_record, smoke, append_of, build_only
         wasmoon="0.18.0; x64 JIT with cancellation-capable codegen, 16 MiB fiber",
         wasmtime="50.0.0 C API; Cranelift, no cache; fuel/epoch/parallel compilation off; 512 KiB Wasm stack",
         performance_scope=scope, candidate_lock_sha256=candidate_lock_sha256,
-        configuration_sha256=configuration_digest(data), proposal_sha256=proposal_sha256,
+        configuration_sha256=configuration_digest(data), public_document_sha256=public_document_sha256,
         python_sha256=sha256(Path(sys.executable)),
     ))
     if (run.out / "s26-environment.json").is_file():
@@ -519,16 +519,16 @@ def main():
         if len(set([*history, opts.out.resolve()])) != len(history) + 1:
             parser.error("supplemental runs require distinct output directories")
     source = source_hashes()
-    proposal_sha256 = sha256(PROPOSAL)
+    public_document_sha256 = sha256(PUBLIC_DOCUMENT)
     if opts.holdout:
         archive = opts.candidate_run.resolve()
         freeze_sha = sha256(opts.candidate_lock)
         identity, _ = verify_candidate_lock(opts.candidate_lock, archive / "environment.json",
                                             archive / "finished.json")
         if (identity["source_sha256"] != json_digest(source)
-                or identity["proposal_sha256"] != proposal_sha256
+                or identity.get("public_document_sha256") != public_document_sha256
                 or (opts.source_revision and opts.source_revision != identity["head"])):
-            raise ValueError("working source or proposal differs from the frozen candidate")
+            raise ValueError("working source or benchmark documentation differs from the frozen candidate")
         opts.source_revision = identity["head"]
         from summarize import reconstruct, validate_construction
 
@@ -621,7 +621,7 @@ def main():
     lock_run(run, data, workers, lib, opts.host_record, opts.smoke, opts.append_to, opts.build_only,
              variants, cells, prior_supplements, opts.source_revision, scope=scope,
              candidate_lock_sha256=freeze_sha if opts.holdout else None,
-             source=source, proposal_sha256=proposal_sha256, manifest=manifest)
+             source=source, public_document_sha256=public_document_sha256, manifest=manifest)
     if opts.holdout:
         verify_holdout_run(run.out, json.loads((run.out / "environment.json").read_bytes()))
     if pilot:
@@ -662,8 +662,8 @@ def main():
         first_group = 0
     if not opts.build_only:
         measure(run, cases, workers, artifacts, protocol, opts.smoke, first_group, variants, cells)
-    if source_hashes() != source or sha256(PROPOSAL) != proposal_sha256:
-        raise ValueError("source or proposal changed during the benchmark")
+    if source_hashes() != source or sha256(PUBLIC_DOCUMENT) != public_document_sha256:
+        raise ValueError("source or public documentation changed during the benchmark")
     write_json(run.out / "finished.json", dict(
         finish_utc_ns=time.time_ns(), load_after=os.getloadavg(),
         samples_sha256=None if opts.build_only else sha256(run.out / "samples.jsonl"),

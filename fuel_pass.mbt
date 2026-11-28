@@ -438,7 +438,7 @@ priv struct FuelFunctionPlan {
 
 ///|
 // Frozen from the lower median of charged sites in loop-free tuning
-// application functions. See docs/evidence/S20.md for provenance.
+// application functions for the historical P2 layout.
 const HYBRID_MIN_SITES : Int32 = 21
 
 ///|

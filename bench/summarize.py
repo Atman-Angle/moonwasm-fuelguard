@@ -793,7 +793,6 @@ def summarize(runs, detailed_build=None):
         "python_sha256": initial_env.get("python_sha256"),
         "dataset_sha256": initial_env["dataset_sha256"],
         "configuration_sha256": configuration_digest(dataset),
-        "proposal_sha256": initial_env.get("proposal_sha256"),
         "candidate_lock_sha256": initial_env.get("candidate_lock_sha256"),
         "inputs": {case["id"]: case["sha256"] for case in cases_for(dataset, scope)},
         "runs": [{name + "_sha256": sha256(run / f"{name}.json")
@@ -805,6 +804,9 @@ def summarize(runs, detailed_build=None):
                         ("summarize.py", "run.py", "dataset.py", "performance_evidence.py")},
         },
     }
+    document_digest_key = ("public_document_sha256" if "public_document_sha256" in initial_env
+                           else "proposal_sha256")
+    report["provenance"][document_digest_key] = initial_env.get(document_digest_key)
     if is_pilot:
         report["comparisons"] = comparisons
         report["pilot"] = {"samples_per_process": PREFIX_PILOT_SAMPLES, "default_selection": False}

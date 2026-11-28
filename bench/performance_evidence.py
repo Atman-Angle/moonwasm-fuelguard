@@ -10,7 +10,7 @@ if __package__:
 else:
     from dataset import FUEL_V2_DATASET_HASHES, ROOT, sha256
 
-PROPOSAL = ROOT / "docs/04_项目申报书_v2.md"
+PUBLIC_DOCUMENT = ROOT / "docs/benchmarks.md"
 FUEL_V2_VARIANTS = ("original", "fuel", "fuel-v2")
 FROZEN_LAYOUT = "fuel-v2-inline-v1"
 FROZEN_BINARIES = {
@@ -86,6 +86,8 @@ def read_json(path):
 
 
 def run_identity(env):
+    document_digest_key = ("public_document_sha256" if "public_document_sha256" in env
+                           else "proposal_sha256")
     return {
         "head": env["head"],
         "source_sha256": json_digest(env["source"]),
@@ -96,7 +98,7 @@ def run_identity(env):
         "python_sha256": env["python_sha256"],
         "dataset_sha256": env["dataset_sha256"],
         "configuration_sha256": env["configuration_sha256"],
-        "proposal_sha256": env["proposal_sha256"],
+        document_digest_key: env[document_digest_key],
     }
 
 
