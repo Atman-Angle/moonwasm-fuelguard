@@ -41,6 +41,7 @@ test "fuel-v1 dynamic rule groups use their specified unit" {
     assert_eq(rule.base, base)
     assert_true(rule.boundary is Barrier)
     assert_eq(rule.dynamic_surcharge(1U), Some(rate))
+    assert_true(rule.dynamic_surcharge(4_294_967_295U) is Some(_))
   }
 }
 
@@ -55,7 +56,7 @@ test "fuel-v1 rejects mathematical i64 overflow before multiplication or additio
 }
 
 ///|
-test "dynamic charge emits a same-site Fuel trap before overflowing math" {
+test "fuel-v2 dynamic charge emits a same-site Fuel trap before overflowing math" {
   let out : Array[@lib.Instruction] = []
   let fuel = @lib.GlobalIdx::new(0U)
   let code = @lib.GlobalIdx::new(1U)
@@ -73,6 +74,7 @@ test "dynamic charge emits a same-site Fuel trap before overflowing math" {
       join_failure: None,
       join_shared: None,
       compact_join: false,
+      fuel_v2: true,
       coalesce_join_publications: false,
     },
     @lib.LocalIdx::new(0U),
@@ -101,6 +103,53 @@ test "dynamic charge emits a same-site Fuel trap before overflowing math" {
     @lib.Instruction::global_set(site),
     @lib.Instruction::unreachable_(),
   ])
+}
+
+///|
+test "fuel-v2 omits dynamic overflow guard when every wasm32 length is safe" {
+  let out : Array[@lib.Instruction] = []
+  let fuel = @lib.GlobalIdx::new(0U)
+  let length = @lib.LocalIdx::new(1U)
+  append_dynamic_charge(
+    out,
+    {
+      wasm_module: @lib.Module::new(),
+      fuel_global: fuel,
+      trap_global: @lib.GlobalIdx::new(1U),
+      trap_site_global: @lib.GlobalIdx::new(2U),
+      charge_helper: None,
+      prefix_failure: None,
+      join_failure: None,
+      join_shared: None,
+      compact_join: false,
+      fuel_v2: true,
+      coalesce_join_publications: false,
+    },
+    @lib.LocalIdx::new(0U),
+    length,
+    { base: 8L, per_unit: 64L, boundary: Barrier, },
+    @lib.Instruction::i32_const(@lib.I32::new(37)),
+  )
+  guard out[:]
+    is [
+      @lib.GlobalGet(balance),
+      @lib.LocalGet(first),
+      @lib.I64Const(@lib.I64(64L)),
+      @lib.I64Mul,
+      @lib.I64Sub,
+      @lib.LocalTee(_),
+      @lib.I64Const(@lib.I64(0L)),
+      @lib.I64LtS,
+      ..,
+    ] else {
+    fail("safe wasm32 dynamic fee should debit the single computed surcharge")
+  }
+  assert_eq(balance, fuel)
+  assert_eq(first, length)
+  assert_eq(
+    out.filter(fn(instruction) { instruction is @lib.I64Mul }).length(),
+    1,
+  )
 }
 
 ///|

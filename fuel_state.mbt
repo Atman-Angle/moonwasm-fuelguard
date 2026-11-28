@@ -9,6 +9,7 @@ priv struct FuelState {
   join_failure : @lib.FuncIdx?
   join_shared : @lib.FuncIdx?
   compact_join : Bool
+  fuel_v2 : Bool
   coalesce_join_publications : Bool
 }
 
@@ -104,6 +105,7 @@ fn add_fuel_state(
         join_failure: None,
         join_shared: None,
         compact_join: false,
+        fuel_v2: false,
         coalesce_join_publications: false,
       })
     }

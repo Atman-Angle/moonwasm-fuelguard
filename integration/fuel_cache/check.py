@@ -1,4 +1,4 @@
-"""Check the fuel-v1.2 layouts against exact boundary traces in two engines."""
+"""Check Fuel v2 boundary traces in two engines."""
 
 import argparse
 import re
@@ -9,9 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from integration.stack_pass import check as stack
 
 MAX = (1 << 63) - 1
-PACKED_MAX = (1 << 31) - 1
-COMPACT_V2 = "join-span-compact-v2"
-LAYOUTS = tuple(layout for layout in stack.JOIN_LAYOUTS if layout != COMPACT_V2)
+CODEGEN = "fuel-v2"
 
 
 def balance(value):
@@ -33,11 +31,9 @@ def inspect_balance(name, product):
 
 
 def paired(name, source, checks, *, fuel=MAX, units=100000, depth=128, flags=()):
-    for layout in LAYOUTS:
-        stack.CODEGEN = layout
-        label = f"{name}-{layout}"
-        product, _ = stack.instrument(label, source, units, depth, fuel, flags)
-        stack.run(label, inspect_balance(label, product), *checks)
+    product, _ = stack.instrument(name, source, units, depth, fuel, flags)
+    stack.run(name, product, *(check for check in checks if '"probe_fuel"' not in check))
+    stack.run(f"{name}-balance", inspect_balance(name, product), *checks)
 
 
 def exit_paths():
@@ -71,8 +67,8 @@ def trap_and_dynamic():
     paired("native-trap-prepay", source, (
         stack.trap_check(stack.invoke("go", 1), 0, 0, "integer divide by zero"), balance(2),
     ), fuel=10)
-    paired("first-unpaid-prefix", source, (
-        stack.trap_check(stack.invoke("go", 1), 1, 6), balance(1),
+    paired("unaffordable-first-site", source, (
+        stack.trap_check(stack.invoke("go", 1), 1, 4),
     ), fuel=5)
     source = stack.compile_wat("bulk-callee", """(module (memory 1 1)
       (func $fill i32.const 0 i32.const 65 i32.const 1 memory.fill)
@@ -83,7 +79,7 @@ def trap_and_dynamic():
         stack.returns(stack.invoke("go", 1), ("i32", 42)), balance(0),
     ), fuel=14, flags=flags)
     paired("after-dynamic-call-low", source, (
-        stack.trap_check(stack.invoke("go", 1), 1, 9), balance(0),
+        stack.trap_check(stack.invoke("go", 1), 1, 9),
     ), fuel=13, flags=flags)
     paired("dynamic-callee-low", source, (
         stack.trap_check(stack.invoke("go", 1), 1, 4), balance(0),
@@ -108,11 +104,10 @@ def stack_boundaries():
     ):
         paired(name, source, (stack.trap_check(invoke, code, site), balance(remaining)),
                fuel=7, units=units, depth=depth)
-    for bound in (PACKED_MAX, PACKED_MAX + 1, MAX):
-        paired(f"counter-width-{bound}", source, (
-            stack.returns(invoke, ("i32", 42)), balance(MAX - 7),
-            stack.returns(invoke, ("i32", 42)), balance(MAX - 14),
-        ), units=bound, depth=bound)
+    paired("packed-counter-max", source, (
+        stack.returns(invoke, ("i32", 42)), balance(MAX - 7),
+        stack.returns(invoke, ("i32", 42)), balance(MAX - 14),
+    ), units=stack.PACKED_MAX, depth=stack.PACKED_MAX)
 
 
 def indirect():
@@ -146,46 +141,32 @@ def import_reentry():
       (import "bridge" "slots" (table 1 funcref))
       (import "guest" "nested" (func $nested))
       (elem (i32.const 0) func $nested))"""
-    for layout in LAYOUTS:
-        stack.CODEGEN = layout
-        for budget, depth in ((7, 3), (8, 3), (8, 2)):
-            label = f"reentry-{layout}-{budget}-{depth}"
-            product, _ = stack.instrument(label, source, units=100000, depth=depth, fuel=budget,
-                                          flags=("--allow-import", "bridge.tick"))
-            observer = inspect_balance(label, product)
-            guest = stack.wast_module(observer).replace("(module binary", "(module $guest binary", 1)
-            if depth == 2 or budget == 7:
-                code, site, remaining = (5, 1, 3) if depth == 2 else (1, 8, 0)
-                suffix = ('(assert_trap (invoke $guest "go" (i32.const 1)) "unreachable")\n'
-                          f'(assert_return (get $guest "__moonwasm_trap_code") (i32.const {code}))\n'
-                          f'(assert_return (get $guest "__moonwasm_trap_site") (i32.const {site}))')
-            else:
-                remaining = 0
-                suffix = '(assert_return (invoke $guest "go" (i32.const 1)) (i32.const 42))'
-            checks = suffix + f'\n(assert_return (get $guest "probe_fuel") (i64.const {remaining}))'
-            stack.wast(label, "\n".join([bridge, guest, connect, checks]), checks.count("(assert_"))
+    from integration.fuel_oracle.join import Effect, Op, evaluate, spans
 
-
-def cold_call_graph():
-    source = stack.compile_wat("cold-call-graph", """(module
-      (type $void (func))
-      (table 1 1 funcref)
-      (elem (i32.const 0) funcref (ref.func $indirect))
-      (func $hot (export "hot")
-        loop call $direct i32.const 0 call_indirect (type $void) end)
-      (func $direct nop)
-      (func $indirect nop)
-      (func $cold (export "cold") nop))""")
-    stack.CODEGEN = "join-span-compact"
-    product, _ = stack.instrument("cold-call-graph-compact", source, flags=("--max-table-elements", 1))
-    wat = stack.print_wasm("cold-call-graph-compact", product)
-    # Four originals, followed by replay (4) and then the shared charge (5).
-    # A ref.func element reachable from the loop must stay inline too.
-    before_cold, cold = wat.split("(func $cold", 1)
-    cold = cold.split("\n  (func", 1)[0]
-    assert not re.search(r"^\s+call 5$", before_cold, re.MULTILINE), wat
-    assert re.search(r"^\s+call 5$", cold, re.MULTILINE), wat
-    stack.run("cold-call-graph", product, stack.returns(stack.invoke("hot")), stack.returns(stack.invoke("cold")))
+    plan = spans((Op("nop"), Op("nop")), 2) + spans(
+        (Op("local.get"), Op("if", (Op("call"),)), Op("i32.const")), 5)
+    for budget, depth in ((6, 3), (7, 3), (8, 3), (9, 3), (8, 2)):
+        label = f"reentry-{budget}-{depth}"
+        product, _ = stack.instrument(label, source, units=100000, depth=depth, fuel=budget,
+                                      flags=("--allow-import", "bridge.tick"))
+        effect = {7: Effect(callee=(2, 3))}
+        if depth == 2:
+            # The nested export's stack wrapper rejects before entering its Fuel span.
+            expected = stack.trap_check(stack.invoke("go", 1), 5, 1)
+            remaining = budget - 5
+        else:
+            wanted = evaluate(budget, plan, (5, 6, 7, 8), effect)
+            expected = (stack.trap_check(stack.invoke("go", 1), wanted.failure, wanted.site)
+                        if wanted.failure else stack.returns(stack.invoke("go", 1), ("i32", 42)))
+            remaining = wanted.remaining
+        runs = [(label, product, expected)]
+        if remaining is not None:
+            runs.append((f"{label}-balance", inspect_balance(label, product),
+                         f"{expected}\n{balance(remaining)}"))
+        for name, module, checks in runs:
+            guest = stack.wast_module(module).replace("(module binary", "(module $guest binary", 1)
+            checks = re.sub(r'\((invoke|get) "', r'(\1 $guest "', checks)
+            stack.wast(name, "\n".join([bridge, guest, connect, checks]), checks.count("(assert_"))
 
 
 def checked_stack_bound():
@@ -200,42 +181,39 @@ def checked_stack_bound():
       (func (export "one_arm") (param i32) (result i32)
         local.get 0 if call $wide drop end
         call $mid))""")
-    for layout in ("join-span-compact", COMPACT_V2):
-        stack.CODEGEN = layout
-        _, caps = stack.instrument(f"checked-stack-audit-{layout}", source, 100000, 4)
-        assert max(caps[0], caps[2]) <= caps[1] < caps[2] + caps[0]
-        go = stack.invoke("same_scope")
-        exact = caps[3] + caps[2] + caps[0]
-        for name, units, depth, expected in (
-            ("exact", exact, 3, stack.returns(go, ("i32", 7))),
-            ("first-units", caps[3] + caps[1] - 1, 3, stack.trap_check(go, 4, 5)),
-            ("nested-units", caps[3] + caps[1], 3, stack.trap_check(go, 4, 3)),
-            ("nested-depth", exact, 2, stack.trap_check(go, 5, 3)),
-            ("skipped-arm", caps[4] + caps[2] - 1, 3,
-             stack.trap_check(stack.invoke("one_arm", 0), 4, 15)),
-        ):
-            label = f"checked-stack-{name}-{layout}"
-            product, _ = stack.instrument(label, source, units, depth)
-            stack.run(label, product, expected)
+    _, caps = stack.instrument("checked-stack-audit", source, 100000, 4)
+    assert max(caps[0], caps[2]) <= caps[1] < caps[2] + caps[0]
+    go = stack.invoke("same_scope")
+    exact = caps[3] + caps[2] + caps[0]
+    for name, units, depth, expected in (
+        ("exact", exact, 3, stack.returns(go, ("i32", 7))),
+        ("first-units", caps[3] + caps[1] - 1, 3, stack.trap_check(go, 4, 5)),
+        ("nested-units", caps[3] + caps[1], 3, stack.trap_check(go, 4, 3)),
+        ("nested-depth", exact, 2, stack.trap_check(go, 5, 3)),
+        ("skipped-arm", caps[4] + caps[2] - 1, 3,
+         stack.trap_check(stack.invoke("one_arm", 0), 4, 15)),
+    ):
+        label = f"checked-stack-{name}"
+        product, _ = stack.instrument(label, source, units, depth)
+        stack.run(label, product, expected)
 
 
 def main():
-    global LAYOUTS
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--include-compact-v2", action="store_true")
+    evidence = stack.runtime.acceptance_directory()
+    parser.add_argument("--out", type=Path, required=evidence is None, default=evidence)
     opts = parser.parse_args()
-    if opts.include_compact_v2:
-        LAYOUTS = (*LAYOUTS, COMPACT_V2)
+    if not __debug__:
+        parser.error("run Python without -O so assertions execute")
     stack.OUT = stack.runtime.OUT = opts.out.resolve()
-    stack.OUT.mkdir(parents=True)
+    stack.OUT.mkdir(parents=True, exist_ok=evidence == stack.OUT)
+    stack.CODEGEN = CODEGEN
     stack.build_instrument("build-fuel-cache-tests")
-    for check in (exit_paths, trap_and_dynamic, stack_boundaries, indirect, import_reentry, cold_call_graph):
+    for check in (exit_paths, trap_and_dynamic, stack_boundaries, indirect, import_reentry,
+                  checked_stack_bound):
         check()
-    if opts.include_compact_v2:
-        checked_stack_bound()
     from integration.fuel_cache import oracle_cases
-    oracle_cases.run(LAYOUTS)
+    oracle_cases.run()
 
 
 if __name__ == "__main__":

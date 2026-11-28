@@ -4,17 +4,22 @@ import json
 import math
 import random
 import re
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
 
-from dataset import check_start, sha256, wasm_start
+from dataset import A17_HOLDOUT_SHA256, check_start, instrumentation_markers, sha256, wasm_start
+from performance_evidence import (cases_for, configuration_digest, create_candidate_lock, evidence_scope,
+                                  json_digest, performance_result, size_status, timing_protocol,
+                                  verify_finished, verify_holdout_run)
 from run import (AUDIT_STAGES, BUILD_STAGES, CODEGEN, DATASET_SHA256, ENGINES, FUEL_STAGES,
                  CACHED_JOIN_VARIANTS, COMPACT_JOIN_VARIANTS, COMPACT_V2_VARIANTS, HISTORICAL_DATASET_SHA256, JOIN_VARIANTS,
                  ORIGINAL_BUILD_STAGES, P1_VARIANTS, PREFIX_PILOT_SAMPLES, PREFIX_VARIANTS,
-                 S18_BUILD_STAGES, S20_VARIANTS, S29_VARIANTS, S29_CHECKS, S29_DEBUG_CLI,
-                 S29_DETERMINISM_CASE, VARIANTS, check_s29_environment, check_s29_sampling_source,
+                 S18_BUILD_STAGES, S20_VARIANTS, S29_VARIANTS, S29_CHECKS, S29_DEBUG_CLI, S29_LAYOUTS,
+                 FUEL_V2_BUILD_STAGES, FUEL_V2_ONLY_STAGES,
+                 S29_DETERMINISM_CASE, FORMAL_V2_VARIANTS, VARIANTS, check_s29_environment, check_s29_sampling_source,
                  cli_build_argv, fuel_model, manifest_name, native_build_argv)
 
 QUANTILES = (0.5, 0.95)
@@ -36,7 +41,7 @@ def borderline(result, limit):
     return result["low"] <= limit < result["high"]
 
 
-def statistics(groups, draws, rng):
+def statistics(groups, draws, rng, *, clustered=True):
     # Axes: matched independent process groups, interleaved cycles, variants.
     array = np.asarray(groups, dtype=np.float64)
     nprocess, nsample, nvariant = array.shape
@@ -45,8 +50,10 @@ def statistics(groups, draws, rng):
     for start in range(0, draws, 128):
         size = min(128, draws - start)
         processes = rng.integers(nprocess, size=(size, nprocess, 1))
-        cycles = rng.integers(nsample, size=(size, nprocess, nsample))
-        # Draw the same process and sample indices for each paired variant.
+        # Keep each process's full ordered series and interleaved variants together.
+        # Older layout comparisons keep their historical replay method.
+        cycles = np.arange(nsample) if clustered else rng.integers(
+            nsample, size=(size, nprocess, nsample))
         replicate = array[processes, cycles].reshape(size, -1, nvariant)
         sampled[:, :, start:start + size] = np.quantile(
             replicate, QUANTILES, axis=1, method="linear").transpose(0, 2, 1)
@@ -129,26 +136,31 @@ def checked_transcripts(run, variants, cases, protocol, first_group, *, input_ru
 def reconstruct(runs):
     first = runs[0]
     dataset_digest = sha256(first / "dataset.json")
-    if dataset_digest not in (DATASET_SHA256, HISTORICAL_DATASET_SHA256):
+    if dataset_digest not in (DATASET_SHA256, HISTORICAL_DATASET_SHA256, A17_HOLDOUT_SHA256):
         raise ValueError("raw run does not match the frozen dataset")
     frozen = json.loads((first / "dataset.json").read_bytes())
-    protocol = frozen["sampling"]
-    case_metadata = {case["id"]: case for case in frozen["entries"]
-                     if case["split"] == "tuning" and case["windows"]}
-    expected = {(engine, case, window) for engine in ENGINES
-                for case, metadata in case_metadata.items() for window in metadata["windows"]}
     first_env_path = first / "environment.json"
     first_env = json.loads(first_env_path.read_bytes())
+    scope = evidence_scope(first_env)
+    if scope == "holdout" and len(runs) != 1:
+        raise ValueError("holdout uses one fixed sample size")
+    protocol = timing_protocol(frozen, scope)
+    case_metadata = {case["id"]: case for case in cases_for(frozen, scope) if case["windows"]}
+    expected = {(engine, case, window) for engine in ENGINES
+                for case, metadata in case_metadata.items() for window in metadata["windows"]}
     variants = tuple(first_env.get("variants", VARIANTS))
-    if variants != S29_VARIANTS and len(runs) > 2:
-        raise ValueError("only S29 supports multiple supplemental runs")
+    formal_v2 = variants == FORMAL_V2_VARIANTS
+    if dataset_digest == A17_HOLDOUT_SHA256 and not formal_v2:
+        raise ValueError("the fresh A17 holdout dataset requires the Fuel v2 layout")
+    if variants not in (S29_VARIANTS, FORMAL_V2_VARIANTS) and len(runs) > 2:
+        raise ValueError("only formal comparisons support multiple supplemental runs")
     if variants in (*JOIN_PILOTS, S29_VARIANTS) and dataset_digest != DATASET_SHA256:
         raise ValueError("join-span comparison requires the SIMD-free dataset")
     if variants in (PREFIX_VARIANTS, *JOIN_PILOTS):
         protocol = {**protocol, "samples": PREFIX_PILOT_SAMPLES}
         if len(runs) != 1 or json.loads((first / "pilot-protocol.json").read_bytes()) != protocol:
             raise ValueError("unexpected pilot protocol")
-    elif variants not in (VARIANTS, P1_VARIANTS, S20_VARIANTS, S29_VARIANTS):
+    elif variants not in (VARIANTS, P1_VARIANTS, S20_VARIANTS, S29_VARIANTS, FORMAL_V2_VARIANTS):
         raise ValueError(f"unexpected variants: {variants}")
     count = protocol["samples"]
     warmup = protocol["warmups"]
@@ -160,7 +172,11 @@ def reconstruct(runs):
         env = json.loads((run / "environment.json").read_bytes())
         if (tuple(env.get("variants", VARIANTS)) != variants or env["smoke"]
                 or env["dataset_sha256"] != dataset_digest
-                or sha256(run / "dataset.json") != dataset_digest):
+                or sha256(run / "dataset.json") != dataset_digest
+                or evidence_scope(env) != scope
+                or env.get("candidate_lock_sha256") != first_env.get("candidate_lock_sha256")
+                or ("performance_scope" in env and
+                    env["configuration_sha256"] != configuration_digest(frozen))):
             raise ValueError("run has no matching formal dataset")
         if env.get("build_only"):
             raise ValueError("construction-only evidence has no timing run")
@@ -170,10 +186,14 @@ def reconstruct(runs):
         if sha256(run / "libwasmtime.so") != env["wasmtime_lib_sha256"]:
             raise ValueError("archived Wasmtime library disagrees with environment")
         ref_sha = env.get("frozen_workers_sha256")
-        if variants == S29_VARIANTS:
+        if (variants == S29_VARIANTS
+                or (formal_v2 and ("performance_scope" not in env
+                                   or (run / "s26-environment.json").is_file()))):
             check_s29_environment(run / "s26-environment.json", env)
-            if index:
-                check_s29_sampling_source(first_env, env)
+        if index and variants in (S29_VARIANTS, FORMAL_V2_VARIANTS):
+            check_s29_sampling_source(first_env, env)
+        if scope == "holdout":
+            verify_holdout_run(run, env)
         if ref_sha:
             reference = run / "frozen-workers.json"
             previous = json.loads(reference.read_bytes())
@@ -186,15 +206,16 @@ def reconstruct(runs):
                 env[field] != first_env[field] for field in
                 ("binaries", "tools", "wasmtime_lib_sha256", "host", "affinity", "stack", "uname"))):
             raise ValueError("appended samples used a different performance environment")
-        if variants == S29_VARIANTS and (env.get("append_of") != (sha256(first_env_path) if index else None)
+        if variants in (S29_VARIANTS, FORMAL_V2_VARIANTS) and (env.get("append_of") != (sha256(first_env_path) if index else None)
                 or env.get("prior_supplements", []) !=
                 [sha256(prior / "environment.json") for prior in runs[1:index]]):
-            raise ValueError("S29 supplemental history differs from the archived runs")
+            raise ValueError("formal supplemental history differs from the archived runs")
         subset = env.get("cells")
         selected = {tuple(cell) for cell in subset} if subset is not None else expected
         if not selected or not selected.issubset(expected) or (index == 0 and subset is not None):
             raise ValueError("invalid supplemental timing cells")
         finish = json.loads((run / "finished.json").read_bytes())
+        verify_finished(run, env, finish)
         path = run / "samples.jsonl"
         if finish["samples_sha256"] != sha256(path):
             raise ValueError("raw sample file changed")
@@ -253,12 +274,15 @@ def reconstruct(runs):
     }, phases, compilation
 
 
-def validate_construction(run, dataset, *, require_detailed=False, variants=VARIANTS):
-    binaries = json.loads((run / "environment.json").read_bytes())["binaries"]
+def validate_construction(run, dataset, *, require_detailed=False, variants=VARIANTS, in_progress=False):
+    env = json.loads((run / "environment.json").read_bytes())
+    binaries = env["binaries"]
+    if not in_progress:
+        verify_finished(run, env, json.loads((run / "finished.json").read_bytes()))
     for key, filename in (("build", "build"), ("cli", "instrument.wasm")):
         if sha256(run / filename) != binaries[key]:
             raise ValueError(f"archived construction binary disagrees with environment: {filename}")
-    cases = {case["id"]: case for case in dataset["entries"] if case["split"] == "tuning"}
+    cases = {case["id"]: case for case in cases_for(dataset, evidence_scope(env))}
     volumes = json.loads((run / "volumes.json").read_bytes())
     builds = json.loads((run / "builds.json").read_bytes())
     processes = dataset["sampling"]["build_processes"]
@@ -291,6 +315,7 @@ def validate_construction(run, dataset, *, require_detailed=False, variants=VARI
     digests = {}
     site_tables = {}
     fuel_span_tables = {}
+    stack_models = set()
     for row in volumes:
         name, variant = row["case"], row["variant"]
         case = cases[name]
@@ -311,6 +336,17 @@ def validate_construction(run, dataset, *, require_detailed=False, variants=VARI
             sidecar = path.stat().st_size
             manifest = json.loads(path.read_bytes())
             details = manifest["instrumentation"]
+            stack_model = details["stack_model"]
+            stack_models.add(stack_model)
+            if stack_model not in ("stack-v1", "stack-v2") or len(stack_models) != 1:
+                raise ValueError(f"unknown or mixed stack model: {name}/{variant}")
+            fuel = fuel_model(variant)
+            metering = "join-span" if fuel in ("fuel-v1.2", "fuel-v2") else "per-instruction"
+            layout = "" if variant == "p0" else f"|codegen={CODEGEN[variant]}"
+            marker = (f"production-v1|{fuel}|diagnostics-v1|metering={metering}"
+                      f"|growth=growth-v1|stack={stack_model}{layout}")
+            if instrumentation_markers(wasm) != [marker.encode()]:
+                raise ValueError(f"Wasm marker disagrees with production manifest: {name}/{variant}")
             frozen_config = dataset["config"]
             expected_config = dict(
                 fuel=str(frozen_config["fuel"]), max_stack_units=str(case["stack_units"]),
@@ -318,19 +354,24 @@ def validate_construction(run, dataset, *, require_detailed=False, variants=VARI
                 max_table_elements=frozen_config["table_elements"],
                 allowed_imports=[dict(module="wasi_snapshot_preview1", name="fd_write")] if case["stdout"] else [],
             )
-            expected_details = dict(profile="production-v1", fuel_model=fuel_model(variant),
-                                    growth_model="growth-v1", stack_model="stack-v1",
+            expected_details = dict(profile="production-v1", fuel_model=fuel,
+                                    growth_model="growth-v1", stack_model=stack_model,
                                     diagnostics_abi="diagnostics-v1", codegen=CODEGEN[variant],
                                     config=expected_config)
-            if (manifest["schema"] != "fuelguard-manifest-v1"
+            schema = "fuelguard-manifest-v2" if variant == "fuel-v2" else "fuelguard-manifest-v1"
+            passes_match = ("passes" not in manifest if variant == "fuel-v2" else
+                            manifest.get("passes") == ["FuelPass", "GrowthPass", "StackPass"])
+            if (manifest["schema"] != schema
+                    or (variant == "fuel-v2" and manifest.get("deterministic") is not True)
                     or manifest["input_sha256"] != case["sha256"]
                     or manifest["output_sha256"] != digest
-                    or manifest["passes"] != ["FuelPass", "GrowthPass", "StackPass"]
+                    or not passes_match
                     or any(details[key] != expected for key, expected in expected_details.items())):
                 raise ValueError(f"wrong production manifest: {name}/{variant}")
-            sites = details["sites"]
-            if site_tables.setdefault(name, sites) != sites:
-                raise ValueError(f"metering sites differ between layouts: {name}/{variant}")
+            if "sites" in details:
+                sites = details["sites"]
+                if site_tables.setdefault(name, sites) != sites:
+                    raise ValueError(f"metering sites differ between layouts: {name}/{variant}")
             if fuel_model(variant) == "fuel-v1.2" and (
                     fuel_span_tables.setdefault(name, details["fuel_spans"]) != details["fuel_spans"]):
                 raise ValueError(f"fuel-v1.2 span boundaries differ: {name}/{variant}")
@@ -340,8 +381,8 @@ def validate_construction(run, dataset, *, require_detailed=False, variants=VARI
                                str(original_run / name / path.name)]
             if not verify or verify["status"] != 0 or verify["argv"] != expected_verify:
                 raise ValueError(f"missing manifest verification evidence: {name}/{variant}")
-            fits = size <= 2 * case["bytes"] if case["bytes"] >= 10240 else size - case["bytes"] <= 10240
-            status = "PASS" if fits else "FAIL"
+            if case["kind"] == "application" or "performance_scope" not in env:
+                status = size_status(case["bytes"], size)
         if (row["bytes"], row["original_bytes"], row["sha256"], row["kind"],
             row["sidecar_bytes"], row["a19"]) != (size, case["bytes"], digest,
                                                  case["kind"], sidecar, status):
@@ -364,7 +405,8 @@ def validate_construction(run, dataset, *, require_detailed=False, variants=VARI
         case = cases[name]
         if group is None:
             cli = original_run / "instrument.wasm"
-            expected = [cli_build_argv(cli, variant_wasm, case, path)]
+            explicit = variant_wasm != "fuel-v2" or "performance_scope" not in env
+            expected = [cli_build_argv(cli, variant_wasm, case, path, explicit_layout=explicit)]
             if variant_wasm == "p0" and variants not in (S20_VARIANTS, S29_VARIANTS):
                 expected.append(cli_build_argv(cli, variant_wasm, case, path, explicit_layout=False))
         else:
@@ -385,7 +427,9 @@ def validate_construction(run, dataset, *, require_detailed=False, variants=VARI
             phases = (BUILD_STAGES, S18_BUILD_STAGES) if variant == "p0" else (BUILD_STAGES,)
             if not require_detailed and variant == "p0":
                 phases += (ORIGINAL_BUILD_STAGES,)
-        if variants == S29_VARIANTS:
+        if variants == FORMAL_V2_VARIANTS:
+            phases = (FUEL_V2_ONLY_STAGES if variant == "fuel" else FUEL_V2_BUILD_STAGES,)
+        elif variants == S29_VARIANTS:
             phases = (FUEL_STAGES if variant == "fuel" else BUILD_STAGES,)
         if (tuple(phase for phase, _ in raw) not in phases or dict(raw) != row["phases_ns"]
                 or any(ns < 0 for _, ns in raw) or sum(dict(raw).values()) > row["wall_ns"]):
@@ -446,7 +490,7 @@ def s29_correctness(run, dataset):
             raise ValueError(f"S29 requires one debug instrumenter record: {model}")
         witnesses = ("prefix-23", "bulk-9-1") if model == "fuel-v1" else (
             "after-dynamic-call-exact", "first-unpaid-prefix", "leaf-stack-first")
-        for layout in (variant for variant in CODEGEN if fuel_model(variant) == model):
+        for layout in (variant for variant in S29_LAYOUTS if fuel_model(variant) == model):
             for witness in witnesses:
                 name = f"{witness}-{layout}"
                 if model == "fuel-v1":
@@ -470,7 +514,7 @@ def s29_correctness(run, dataset):
                         raise ValueError(f"missing S29 wasmoon WAST assertions: {check}")
         a18[model] = dict(stdout=log.name, sha256=sha256(log), commands=len(observed))
     a16 = {}
-    for layout in CODEGEN:
+    for layout in S29_LAYOUTS:
         name = Path(manifest_name(layout))
         product_sha = sha256(path / f"{layout}-0.wasm")
         manifest_sha = sha256(path / name)
@@ -520,19 +564,25 @@ def join_span_statistics(path):
 def summarize(runs, detailed_build=None):
     first = runs[0]
     initial_env = json.loads((first / "environment.json").read_bytes())
+    scope = evidence_scope(initial_env)
+    if scope == "holdout" and len(runs) != 1:
+        raise ValueError("holdout uses one fixed sample size")
     s29 = tuple(initial_env.get("variants", VARIANTS)) == S29_VARIANTS
-    if s29 and len(runs) > 1:
+    formal_v2 = tuple(initial_env.get("variants", VARIANTS)) == FORMAL_V2_VARIANTS
+    if (s29 or formal_v2) and len(runs) > 1:
         previous = summarize(runs[:-1], detailed_build)
         expected = previous["borderline_cells"]
         actual = json.loads((runs[-1] / "environment.json").read_bytes())["cells"]
         if not expected or actual != expected:
-            raise ValueError("S29 supplement must cover the preceding report's borderline cells")
+            raise ValueError("formal supplement must cover the preceding report's borderline cells")
     dataset, variants, groups, phases, compilation = reconstruct(runs)
     candidate = variants[-1]
     is_pilot = variants in (PREFIX_VARIANTS, *JOIN_PILOTS)
-    protocol = dataset["sampling"]
-    if s29 and (detailed_build is not None or np.__version__ != "1.26.4"):
-        raise ValueError("S29 replay requires the original construction records and NumPy 1.26.4")
+    protocol = timing_protocol(dataset, scope)
+    if (s29 or formal_v2) and detailed_build is not None:
+        raise ValueError("this comparison requires the original construction records")
+    if s29 and np.__version__ != "1.26.4":
+        raise ValueError("historical S29 replay requires NumPy 1.26.4")
     volumes, builds = validate_construction(first, dataset, variants=variants)
     correctness = s29_correctness(first, dataset) if s29 else None
     build_source = first
@@ -556,7 +606,7 @@ def summarize(runs, detailed_build=None):
     geometric = defaultdict(list)
     versus_p0 = defaultdict(list)
     for (engine, case, window), group in sorted(groups.items()):
-        points, draws = statistics(group, protocol["bootstrap_draws"], rng)
+        points, draws = statistics(group, protocol["bootstrap_draws"], rng, clustered=formal_v2)
         kind = by_name[case]["kind"]
         for variant, name in enumerate(variants):
             full = name in CODEGEN
@@ -609,36 +659,41 @@ def summarize(runs, detailed_build=None):
         aggregates.append(dict(engine=engine, window=window, variant="p1-over-p0",
                                median_geomean_ratio=interval(point, draws), workloads=len(values),
                                gate=None, borderline=None))
-    largest = max((case for case in dataset["entries"] if case["kind"] == "build"),
-                  key=lambda row: row["bytes"])
+    build_cases = [case for case in cases_for(dataset, scope) if case["kind"] == "build"]
+    largest = max(build_cases, key=lambda row: row["bytes"], default=None)
     comparisons = {}
     for layout in (name for name in variants if name in CODEGEN):
-        measured = [row for row in builds if row["case"] == largest["id"]
-                    and row["variant"] in (layout, f"{layout}-cli")]
-        a20 = {
-            "max_input": largest["id"], "time_limit_ns": 10_000_000_000, "rss_limit_kib": 524288,
-            "peak_wall_ns": max(row["wall_ns"] for row in measured),
-            "peak_rss_kib": max(row["peak_rss_kib"] for row in measured),
-        }
-        a20["status"] = ("PASS" if a20["peak_wall_ns"] <= a20["time_limit_ns"]
-                         and a20["peak_rss_kib"] <= a20["rss_limit_kib"] else "FAIL")
+        a20 = {"status": "NOT_RUN"}
+        if largest is not None:
+            measured = [row for row in builds if row["case"] == largest["id"]
+                        and row["variant"] in (layout, f"{layout}-cli")]
+            a20 = {
+                "max_input": largest["id"], "time_limit_ns": 10_000_000_000, "rss_limit_kib": 524288,
+                "peak_wall_ns": max(row["wall_ns"] for row in measured),
+                "peak_rss_kib": max(row["peak_rss_kib"] for row in measured),
+            }
+            a20["status"] = ("PASS" if a20["peak_wall_ns"] <= a20["time_limit_ns"]
+                             and a20["peak_rss_kib"] <= a20["rss_limit_kib"] else "FAIL")
         aggregate_rows = [row for row in aggregates if row["variant"] == layout]
         a17_fails = any(row["gate"] == "FAIL" for row in aggregate_rows) or any(
             "FAIL" in (row.get("median_gate"), row.get("p95_gate"))
             for row in workloads if row["variant"] == layout)
         gates = dict(
             A17="NOT_RUN" if is_pilot else ("FAIL" if a17_fails else "PASS"),
-            A19="FAIL" if any(row["a19"] == "FAIL" and row["variant"] == layout for row in volumes) else "PASS",
-            A20=a20["status"],
+            A19="FAIL" if any(row["a19"] == "FAIL" and row["variant"] == layout
+                              and (row["kind"] == "application" or not formal_v2)
+                              for row in volumes) else "PASS",
         )
+        if not formal_v2:
+            gates["A20"] = a20["status"]
         if correctness is not None:
             gates["A18"] = "PASS"
         comparisons[layout] = dict(codegen=CODEGEN[layout], gates=gates, a20_max_input=a20,
                                    worst_geomean_ratio=max(
                                        row["median_geomean_ratio"]["point"] for row in aggregate_rows))
-        if s29:
+        if variants in (S29_VARIANTS, FORMAL_V2_VARIANTS) and build_cases:
             scales = []
-            for scale in (row for row in dataset["entries"] if row["kind"] == "build"):
+            for scale in build_cases:
                 native = [row for row in builds if row["case"] == scale["id"] and row["variant"] == layout]
                 cli = next(row for row in builds
                            if row["case"] == scale["id"] and row["variant"] == f"{layout}-cli")
@@ -648,24 +703,32 @@ def summarize(runs, detailed_build=None):
                                    native_peak_rss_kib=max(row["peak_rss_kib"] for row in native),
                                    cli_wall_ns=cli["wall_ns"], cli_peak_rss_kib=cli["peak_rss_kib"]))
             comparisons[layout]["a20_scales"] = scales
-    scope = "S29 formal tuning comparison" if variants == S29_VARIANTS else {
+    description = "S29 formal tuning comparison" if variants == S29_VARIANTS else {
              "p0": "S18 tuning baseline", "p1": "S19 P0/P1 tuning comparison",
              "p2": "S20 P0/P1/P2 tuning comparison",
              "p2-prefix": "S20 exact-prefix tuning pilot", "join-span": "S26 join-span tuning pilot",
              "join-span-cached": "fuel-v1.2 cached tuning pilot",
              "join-span-compact": "S28 compact tuning pilot",
-             "join-span-compact-v2": "compact v2 tuning pilot"}[candidate]
+             "join-span-compact-v2": "compact v2 tuning pilot",
+        "fuel-v2": f"Fuel v2 {scope} measurement"}[candidate]
+    reported_sizes = [{**row, "a19": None} if formal_v2 and row["kind"] != "application" else row
+                      for row in volumes]
     report = dict(
-        schema="fuelguard-bench-report-v1", layout=CODEGEN[candidate],
-        numpy=np.__version__, summarize_sha256=sha256(Path(__file__)), scope=scope,
-        aggregates=aggregates, workloads=workloads, sizes=volumes, builds=builds,
+        schema="fuelguard-bench-report-v2" if formal_v2 else "fuelguard-bench-report-v1",
+        layout=CODEGEN[candidate],
+        numpy=np.__version__, summarize_sha256=sha256(Path(__file__)), scope=description,
+        performance_scope=scope,
+        aggregates=aggregates, workloads=workloads, sizes=reported_sizes, builds=builds,
         candidate_gates=comparisons[candidate]["gates"],
         a20_max_input=comparisons[candidate]["a20_max_input"],
         construction_evidence={"directory": build_source.name,
                                "environment_sha256": sha256(build_source / "environment.json")},
         final_acceptance={name: "NOT_RUN" for name in ("A17", "A18", "A19", "A20")},
+        performance_verdict="NOT_RUN",
     )
-    if variants in (S20_VARIANTS, S29_VARIANTS):
+    if formal_v2:
+        report["comparisons"] = comparisons
+    elif variants in (S20_VARIANTS, S29_VARIANTS):
         report["comparisons"] = comparisons
         report["performance_eligible"] = [layout for layout, row in comparisons.items()
                                           if all(result == "PASS" for result in row["gates"].values())]
@@ -688,6 +751,60 @@ def summarize(runs, detailed_build=None):
                           dict(directory=run.name, environment_sha256=sha256(run / "environment.json"),
                                samples_sha256=sha256(run / "samples.jsonl")) for run in runs],
                       holdout_executions=0)
+    if variants == FORMAL_V2_VARIANTS:
+        borderline_cells = {
+            (row["engine"], row["case"], row["window"])
+            for row in workloads
+            if row.get("median_borderline") or row.get("p95_borderline")
+        }
+        borderline_windows = {(row["engine"], row["window"])
+                              for row in aggregates if row["borderline"]}
+        borderline_cells.update(
+            (row["engine"], row["case"], row["window"])
+            for row in workloads
+            if row["kind"] == "application"
+            and (row["engine"], row["window"]) in borderline_windows
+        )
+        report.update(
+            borderline_cells=[list(cell) for cell in sorted(borderline_cells)],
+            variants=variants,
+            fuel_models={"fuel-v2": fuel_model("fuel-v2")},
+            timing_evidence=[
+                dict(directory=run.name, environment_sha256=sha256(run / "environment.json"),
+                     samples_sha256=sha256(run / "samples.jsonl")) for run in runs
+            ],
+        )
+        gates = comparisons[candidate]["gates"]
+        report["final_acceptance"], report["performance_verdict"] = performance_result(
+            scope, gates["A17"], gates["A19"], freeze_verified=scope == "holdout")
+        if scope == "tuning":
+            report["tuning_results"] = gates
+        else:
+            del report["candidate_gates"]
+        report["engineering_checks"] = {"A20": comparisons[candidate]["a20_max_input"]}
+        report["confidence_interval"] = {
+            "level": 0.95, "method": "paired whole-process percentile bootstrap",
+            "draws": protocol["bootstrap_draws"], "initial_independent_processes": protocol["processes"],
+        }
+    report["provenance"] = {
+        "head": initial_env["head"], "source_sha256": json_digest(initial_env["source"]),
+        "toolchain": initial_env["tools"], "binaries": initial_env["binaries"],
+        "wasmtime_lib_sha256": initial_env["wasmtime_lib_sha256"],
+        "python_sha256": initial_env.get("python_sha256"),
+        "dataset_sha256": initial_env["dataset_sha256"],
+        "configuration_sha256": configuration_digest(dataset),
+        "proposal_sha256": initial_env.get("proposal_sha256"),
+        "candidate_lock_sha256": initial_env.get("candidate_lock_sha256"),
+        "inputs": {case["id"]: case["sha256"] for case in cases_for(dataset, scope)},
+        "runs": [{name + "_sha256": sha256(run / f"{name}.json")
+                  for name in ("environment", "finished")} for run in runs],
+        "analysis": {
+            "python": sys.version.split()[0], "python_sha256": sha256(Path(sys.executable)),
+            "numpy": np.__version__,
+            "scripts": {name: sha256(Path(__file__).with_name(name)) for name in
+                        ("summarize.py", "run.py", "dataset.py", "performance_evidence.py")},
+        },
+    }
     if is_pilot:
         report["comparisons"] = comparisons
         report["pilot"] = {"samples_per_process": PREFIX_PILOT_SAMPLES, "default_selection": False}
@@ -709,13 +826,23 @@ if __name__ == "__main__":
     parser.add_argument("run", type=Path, nargs="+")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--detailed-build", type=Path)
+    parser.add_argument("--freeze-candidate", type=Path,
+                        help="write a candidate freeze record after validating a Fuel v2 tuning archive")
     opts = parser.parse_args()
+    if opts.freeze_candidate and opts.freeze_candidate.resolve() == opts.out.resolve():
+        parser.error("report and candidate freeze must use separate output files")
     report = summarize(opts.run, opts.detailed_build)
     with opts.out.open("x", encoding="utf-8") as output:
         json.dump(report, output, indent=2, ensure_ascii=False)
         output.write("\n")
+    if opts.freeze_candidate:
+        create_candidate_lock(opts.run[0], opts.freeze_candidate)
     if "pilot" in report:
         print(json.dumps({"pilot": report["pilot"], "candidate_gates": report["candidate_gates"]}))
+    elif "confidence_interval" in report:
+        print(json.dumps({key: report[key] for key in
+                          ("performance_scope", "tuning_results", "final_acceptance",
+                           "performance_verdict", "borderline_cells") if key in report}))
     elif "timing_evidence" in report:
         print(json.dumps({"gates": {key: row["gates"] for key, row in report["comparisons"].items()},
                           "performance_eligible": report["performance_eligible"],

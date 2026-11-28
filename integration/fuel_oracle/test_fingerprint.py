@@ -14,8 +14,5 @@ class ModelFingerprint(unittest.TestCase):
         digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
         self.assertEqual(digest, (docs / frozen_name).read_text(encoding="ascii").strip())
 
-    def test_frozen_simd_free_model(self):
-        self.check_fingerprint("fuel-v1.md", "fuel-v1-simd-free.sha256", ["cost_model.mbt"])
-
-    def test_frozen_join_model(self):
-        self.check_fingerprint("fuel-v1.2.md", "fuel-v1.2.sha256", ["cost_model.mbt", "join_fuel.mbt"])
+    def test_fuel_v2_model(self):
+        self.check_fingerprint("fuel-v2.md", "fuel-v2.sha256", ["cost_model.mbt", "join_fuel.mbt"])

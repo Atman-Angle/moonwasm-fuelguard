@@ -119,7 +119,7 @@ def publication_cases(tool, work):
     partial.write_text(json.dumps(incomplete), encoding="utf-8")
     verify(tool, final, partial, 2, "incomplete manifest")
     incomplete = json.loads(manifest)
-    incomplete["passes"] = [False]
+    incomplete["deterministic"] = False
     partial.write_text(json.dumps(incomplete), encoding="utf-8")
     verify(tool, final, partial, 2, "incomplete manifest")
     if os.name != "nt":
@@ -179,9 +179,15 @@ def os_failures(tool_binary):
         subprocess.run(["mount", "-t", "tmpfs", "-o", "size=4096", "tmpfs", small], check=True)
         try:
             disk_tool = [moonrun, "--", tool]
-            for output, manifest in ((small / "out.wasm", writable / "out.json"),
-                                     (writable / "out.wasm", small / "out.json")):
+            cases = ((small / "out.wasm", writable / "out.json"),
+                     (writable / "out.wasm", small / "out.json"))
+            for index, (output, manifest) in enumerate(cases):
+                filler = small / ".capacity-reservation"
+                if index == 1:
+                    filler.write_bytes(b"x")
                 run(instrument(disk_tool, source, output, manifest), 2, "no space left on device")
+                if index == 1:
+                    filler.unlink()
                 assert not output.exists() and not manifest.exists()
                 no_temps(writable, small)
             assert sha256(source) == source_hash

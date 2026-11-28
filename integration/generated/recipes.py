@@ -8,6 +8,8 @@ SEED = 170026
 JOIN_VERSION = "fuelguard-generated-v2"
 JOIN_SEED = 270019
 JOIN_LAYOUTS = ("join-span", "join-span-cached", "join-span-compact", "join-span-compact-v2")
+FUEL_V2 = "fuel-v2"
+SPAN_LAYOUTS = (*JOIN_LAYOUTS, FUEL_V2)
 COUNT = 10_000
 CAPS = {"stack_units": 100_000, "call_depth": 64, "memory_pages": 2, "table_elements": 2}
 FUEL = 100_000
@@ -203,6 +205,10 @@ class Recipe:
     def trial(self, codegen="p0"):
         trial = next(fn for fn in JOIN_FAMILIES if fn.__name__ == self.family)(
             self.salt, self.size, self.mutated)
+        if codegen == FUEL_V2 and trial.code == 1:
+            first_site = 6 if self.family == "joined_else" else 2
+            return replace(trial, site=first_site,
+                           protected_prefix=0 if trial.prefix is not None else None)
         if codegen in JOIN_LAYOUTS and self.family in ("fuel_limit", "joined_barriers"):
             # An unaffordable span executes no source side effects.
             return replace(trial, protected_prefix=0 if trial.code else trial.prefix)
@@ -216,6 +222,6 @@ def generate(seed, index, codegen="p0"):
     key = int.from_bytes(hashlib.sha256(seed_bytes).digest()[:4], "little") & 0x3fffffff
     salt = key ^ (index * 65537)
     shape = hashlib.sha256(f"{seed}:{index}".encode("ascii")).digest()[0]
-    families = JOIN_FAMILIES if codegen in JOIN_LAYOUTS else FAMILIES
+    families = JOIN_FAMILIES if codegen in SPAN_LAYOUTS else FAMILIES
     return Recipe(seed, index, families[index % len(families)].__name__,
                   salt, 2 + shape % 6, bool(index // len(families) % 2))

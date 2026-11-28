@@ -4,27 +4,26 @@ This is a [MoonBit](https://docs.moonbitlang.com) project.
 
 ## MoonWasm Instrument rules
 
-- The authoritative target architecture is `docs/06_架构设计_MoonWasm_Instrument.md` v3; requirements and release gates are docs 05 and 09. These specify planned production behavior, not current implementation status.
-- Implement FuelGuard analysis and P0/P1/P2 code generation in MoonBit according to docs 12. Docs 10 is reference-only; do not delegate production metering/stack/growth rewriting to wasm-instrument, Binaryen or another external backend. Declared codec/validator dependencies and independent test tools remain allowed.
+- Use [FuelGuard production specification v4](docs/14_FuelGuard生产规格_v4.md) as the sole implementation and acceptance specification. It derives from the project proposal in docs 04 and awaits implementation and revalidation. Docs 05, 06, 07, 09, 12 and 13 are archived history as described in v4 §6.
+- Implement FuelGuard analysis and code generation in MoonBit. Docs 10 is reference-only. Do not delegate production metering, stack or growth rewriting to wasm-instrument, Binaryen or another external backend. Declared codec/validator dependencies and independent test tools remain allowed.
 - Keep the instrumentation core independent from every host runtime. `cmd/instrument` remains wasm/moonx-compatible; `cmd/run` is Linux native and owns the wasmoon adapter.
 - Wasmtime is required as an independent test runtime, not a second product runner. Windows native, wasm5, browsers, GC, component model and multiple memories/tables are out of scope.
-- Apply the explicit production-v1 feature allowlist. Decoder acceptance is not instrumentation support; unsupported instructions and mutable/escaping funcref tables must fail explicitly.
+- Apply the feature scope in v4 §1. Unsupported instructions and mutable/escaping funcref tables must fail explicitly, even when the decoder accepts them.
 - Instrumentation must not add imports. Preserve existing numeric indexes; planned export/start/element target rewrites for stack wrappers require reference coverage tests.
 - The target pipeline is analysis/plan -> Fuel -> Growth -> Stack. Validate every pass output and validate again before encoding; independently validate encoded bytes in integration tests.
-- Fuel uses versioned weighted metered blocks and checked i64 dynamic costs. Never trade away charging semantics, overflow checks or validation for benchmark results.
-- Stack checks reserve shared versioned costs C before original calls; statically audit each layout's A <= C including generated locals/helpers/wrappers, without extra helper budget events. An entry-only depth counter is not a complete stack limiter. Discard instances after traps.
-- Benchmark inline/helper/hybrid candidates under identical semantics on both engines. Freeze the default using tuning data; independent acceptance data only confirms it. Measure full protection including lifecycle/start work and applicable hot calls as well as fuel-only. Release gates in docs 09 are mandatory; no unmeasured best-performance or production-ready claims.
+- Fuel v2 uses versioned weighted metered spans and checked i64 dynamic costs. Never trade away charging semantics, overflow checks or validation for benchmark results.
+- Stack checks reserve shared versioned costs C before original calls. Statically audit A <= C for the default layout, including generated locals, helpers and wrappers. Covered helpers and wrappers incur no extra budget events. Discard instances after traps.
+- Use the single default layout specified in v4 §2.5. The prior layout comparisons are frozen history. Apply the v4 §3–4 gates on both engines and measure full protection including lifecycle/start work and applicable hot calls, with fuel-only data reported separately.
 - Treat third-party Pass combinations as experimental. Do not silently attach production guarantees to them.
-- Do not claim Fuel v3, Stack, Growth, runtime execution or cross-runtime behavior works until tests prove it. Keep README status separate from design targets.
-- Existing coarse Fuel code is a migration baseline, not v3 completion. Model/ABI changes require versioning, migration notes and reproducible evidence.
+- State v4 implementation, runtime and performance status according to the evidence. Model/ABI changes require versioning, migration notes and reproducible evidence.
 
 You can browse and install extra skills here:
 <https://github.com/moonbitlang/skills>
 
 ## Task slices
 
-- For S01–S23, use [the task plan](docs/07_任务分片_MoonWasm_Instrument.md) for scope, dependencies, and acceptance. Consult the relevant architecture and validation sections as needed. Preserve existing work and verify prerequisites against the code and evidence.
-- Choose the implementation and checks appropriate to the slice. Record results and blockers in `docs/evidence/Sxx.md`, then update the task status. Mark a slice done only when its acceptance conditions are met.
+- Derive each v4 task slice, its dependencies and acceptance checks from docs 14. Preserve existing work and verify prerequisites against the code and evidence.
+- Start new v4 evidence pages at [S30](docs/evidence/S30.md), one numbered `docs/evidence/Sxx.md` per slice. Record results, reproduction details and blockers there, then update the task status. Mark a slice done only when its acceptance conditions are met.
 - Use PowerShell on Windows and run Linux checks in a confirmed Linux environment. Commits, pushes, releases, and submissions require a separate request.
 
 ## Project Structure

@@ -81,6 +81,26 @@ test "guard pass returns the input module unchanged when disabled" {
 }
 
 ///|
+test "guard pass rejects configured limits outside the builtin pipeline" {
+  let config = GuardConfig::new(max_memory_pages=Some(16)).unwrap()
+  let guard_pass = GuardPass::new(config)
+  let wasm_module = @lib.Module::new()
+  assert_true(
+    Pass::apply(guard_pass, wasm_module) is Err(NotImplemented("GuardPass")),
+  )
+}
+
+///|
+test "guard pass rejects import allowlists outside the builtin pipeline" {
+  let config = GuardConfig::new(allowed_import_pairs=[("env", "run")]).unwrap()
+  let guard_pass = GuardPass::new(config)
+  let wasm_module = @lib.Module::new()
+  assert_true(
+    Pass::apply(guard_pass, wasm_module) is Err(NotImplemented("GuardPass")),
+  )
+}
+
+///|
 test "empty module passes input policy" {
   assert_true(check_input(@lib.Module::new()) is Ok(_))
 }
@@ -502,14 +522,14 @@ test "fuel state appends mutable i64 budget and diagnostics globals" {
   assert_eq(globals.length(), 3)
   let @lib.Global(
     @lib.GlobalType(fuel_type, fuel_mutable),
-    @lib.Expr(fuel_init)
+    @lib.Expr(fuel_init),
   ) = globals[0]
   assert_eq(fuel_type, @lib.ValType::i64())
   assert_true(fuel_mutable)
   assert_eq(fuel_init, [@lib.Instruction::i64_const(@lib.I64::new(100L))])
   let @lib.Global(
     @lib.GlobalType(trap_type, trap_mutable),
-    @lib.Expr(trap_init)
+    @lib.Expr(trap_init),
   ) = globals[1]
   assert_eq(trap_type, @lib.ValType::i32())
   assert_true(trap_mutable)

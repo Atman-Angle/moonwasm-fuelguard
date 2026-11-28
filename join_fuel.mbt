@@ -26,6 +26,7 @@ priv struct JoinSpan {
 priv struct JoinPlanner {
   spans : Array[JoinSpan?]
   targets : Array[JoinTarget]
+  fuel_v2 : Bool
   mut site : Int32
   mut active : JoinSpan
 }
@@ -80,7 +81,7 @@ fn JoinPlanner::body(
       self.cut()
       continue
     }
-    let boundary = fuel_v1_2_boundary(key, rule)
+    let boundary = join_boundary(key, rule, self.fuel_v2)
     if boundary is Dynamic {
       self.cut()
     }
@@ -90,10 +91,14 @@ fn JoinPlanner::body(
       self.active = {
         count: count + 1,
         total: total + rule.base,
-        weights: weights | (code << (3 * count)),
+        weights: if self.fuel_v2 {
+          0L
+        } else {
+          weights | (code << (3 * count))
+        },
       }
       self.site += 1
-      if self.active.count == JOIN_SPAN_LIMIT {
+      if !self.fuel_v2 && self.active.count == JOIN_SPAN_LIMIT {
         self.cut()
       }
     }
@@ -167,11 +172,16 @@ fn JoinPlanner::body(
 }
 
 ///|
-fn plan_join_spans(body : @lib.Expr, sites : Int32) -> Array[JoinSpan?] {
+fn plan_join_spans(
+  body : @lib.Expr,
+  sites : Int32,
+  fuel_v2~ : Bool = false,
+) -> Array[JoinSpan?] {
   let @lib.Expr(instructions) = body
   let planner : JoinPlanner = {
     spans: Array::make(sites, None),
     targets: [JoinTarget::new()],
+    fuel_v2,
     site: 0,
     active: { count: 0, total: 0L, weights: 0L, },
   }
@@ -189,26 +199,37 @@ fn append_join_charge(
   span : JoinSpan,
   cache~ : @lib.LocalIdx? = None,
 ) -> Unit {
-  let profile = if state.compact_join {
-    (span.weights << JOIN_TOTAL_BITS) | span.total
-  } else {
-    span.weights | (span.total << JOIN_WEIGHT_BITS)
+  let failure = [stack_const(first_site)]
+  if !state.fuel_v2 {
+    let profile = if state.compact_join {
+      (span.weights << JOIN_TOTAL_BITS) | span.total
+    } else {
+      span.weights | (span.total << JOIN_WEIGHT_BITS)
+    }
+    if state.join_shared is Some(shared) {
+      out.append([
+        stack_const(first_site),
+        stack_amount(profile),
+        @lib.Instruction::call(shared),
+      ])
+      return
+    }
+    failure.push(
+      match cache {
+        Some(balance_local) => @lib.Instruction::local_get(balance_local)
+        None => @lib.Instruction::global_get(state.fuel_global)
+      },
+    )
+    failure.push(stack_amount(profile))
   }
-  if state.join_shared is Some(shared) {
-    out.append([
-      stack_const(first_site),
-      stack_amount(profile),
-      @lib.Instruction::call(shared),
-    ])
-    return
-  }
+  failure.push(@lib.Instruction::call(helper))
   let balance = match cache {
     Some(balance_local) => @lib.Instruction::local_get(balance_local)
     None => @lib.Instruction::global_get(state.fuel_global)
   }
   // B starts in [1, MAX_FUEL]. Successful debits leave B in [0, MAX_FUEL].
-  // The validated table and packing bound give 0 < W <= 95. With B and W
-  // both < 2^63, B - W is representable and its sign is exactly B < W.
+  // At most Int32 sites with weight at most 8 keep W representable.
+  // With nonnegative B and positive W, B - W is negative exactly when B < W.
   out.append([balance, stack_amount(span.total), @lib.Instruction::i64_sub()])
   match cache {
     Some(balance_local) => out.push(@lib.Instruction::local_tee(balance_local))
@@ -219,17 +240,16 @@ fn append_join_charge(
   }
   out.append([
     stack_amount(0L),
-    @lib.Instruction::i64_lt_s(),
-    @lib.Instruction::if_(
-      @lib.BlockType::void_(),
-      [
-        stack_const(first_site),
-        balance,
-        stack_amount(profile),
-        @lib.Instruction::call(helper),
-      ],
-      None,
-    ),
+    if state.fuel_v2 {
+      @lib.Instruction::i64_ge_s()
+    } else {
+      @lib.Instruction::i64_lt_s()
+    },
+    if state.fuel_v2 {
+      @lib.Instruction::if_(@lib.BlockType::void_(), [], Some(failure))
+    } else {
+      @lib.Instruction::if_(@lib.BlockType::void_(), failure, None)
+    },
   ])
 }
 
@@ -275,6 +295,19 @@ fn join_cache_checkpoint(
 
 ///|
 fn join_failure_definition(state : FuelState) -> (@lib.RecType, @lib.Func) {
+  if state.fuel_v2 {
+    let signature = @lib.CompType::func([@lib.ValType::i32()], [])
+    let body = charge_trap(
+      state.trap_global,
+      state.trap_site_global,
+      TrapCode::Fuel,
+      @lib.Instruction::local_get(@lib.LocalIdx::new(0U)),
+    )
+    return (
+      @lib.RecType::new(@lib.SubType::comp_type(signature)),
+      @lib.Func::new(@lib.Locals::from_types([]), @lib.Expr::new(body)),
+    )
+  }
   let site = @lib.LocalIdx::new(0U)
   let budget = @lib.LocalIdx::new(1U)
   let profile = @lib.LocalIdx::new(2U)

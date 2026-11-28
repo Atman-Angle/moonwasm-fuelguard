@@ -42,7 +42,8 @@ test "stack audit rejects unpriced vector instructions and refuses SIMD valtypes
   ]
   let simd_source = stack_fixture([audit_func([v128, v128], simd_body)], [])
   assert_true(
-    finalize_stack_layout(simd_source, simd_source) is Err(StackAnalysisFailed(_)),
+    finalize_stack_layout(simd_source, simd_source)
+    is Err(StackAnalysisFailed(_)),
   )
 }
 
@@ -83,6 +84,29 @@ test "stack audit measures typed i64 values and ignores polymorphic dead code" {
 test "stack units keep the vector conservatism clause for the model" {
   assert_eq(stack_units(@lib.ValType::v128()), 2L)
   assert_eq(stack_units(@lib.ValType::i64()), 1L)
+}
+
+///|
+test "packed stack limits and reservation costs reject values beyond 31 bits" {
+  let maximum = 2_147_483_647L
+  assert_true(StackConfig::new(maximum, maximum) is Ok(_))
+  assert_true(
+    StackConfig::new(maximum + 1L, maximum) is Err(InvalidStackLimits(_, _)),
+  )
+  assert_true(
+    StackConfig::new(maximum, maximum + 1L) is Err(InvalidStackLimits(_, _)),
+  )
+  assert_eq(check_shared_cost(0, maximum), maximum)
+  for cost in [0L, maximum + 1L] {
+    try check_shared_cost(3, cost) catch {
+      StackError(message) => {
+        assert_true(message.contains("function 3"))
+        assert_true(message.contains("31 bits"))
+      }
+    } noraise {
+      _ => fail("accepted a shared cost outside the packed stack domain")
+    }
+  }
 }
 
 ///|

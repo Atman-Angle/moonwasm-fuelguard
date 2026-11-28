@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from dataset import DATASET_SHA256, sha256, write_json
+from performance_evidence import size_limit
 from run import ENGINES, PREFIX_PILOT_SAMPLES, Run, measure
 from summarize import checked_transcripts, interval, statistics, validate_construction
 
@@ -65,7 +66,7 @@ def construction(directory, variant, data):
     for row in sizes.values():
         if row["kind"] == "application":
             original = row["original_bytes"]
-            row["limit_bytes"] = original * 2 if original >= 10240 else original + 10240
+            row["limit_bytes"] = size_limit(original)
             row["excess_bytes"] = max(0, row["bytes"] - row["limit_bytes"])
     scales = {}
     for case, size in sizes.items():

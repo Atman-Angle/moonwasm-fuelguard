@@ -2,7 +2,7 @@
 pub fn decode_wasm(bytes : Bytes) -> Result[@lib.Module, InstrumentError] {
   match @binary.decode_module(bytes) {
     Ok(wasm_module) => Ok(wasm_module)
-    Err(error) => Err(DecodeFailed(error.to_string()))
+    Err(error) => Err(DecodeFailed(Show::to_string(error)))
   }
 }
 
@@ -13,7 +13,7 @@ pub fn validate_wasm(
 ) -> Result[Unit, InstrumentError] {
   match @validate.validate_module(wasm_module) {
     Ok(_) => Ok(())
-    Err(error) => Err(ValidationFailed(stage, error.to_string()))
+    Err(error) => Err(ValidationFailed(stage, Show::to_string(error)))
   }
 }
 
@@ -28,7 +28,7 @@ pub fn encode_wasm(
       stage("encode")
       match @binary.encode_module(wasm_module) {
         Ok(bytes) => Ok(bytes)
-        Err(error) => Err(EncodeFailed(error.to_string()))
+        Err(error) => Err(EncodeFailed(Show::to_string(error)))
       }
     }
     Err(error) => Err(error)

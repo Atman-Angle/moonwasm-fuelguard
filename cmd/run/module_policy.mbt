@@ -48,28 +48,66 @@ fn diagnostic_initializer(global : @types.Global) -> Bool {
 }
 
 ///|
+fn valid_packed_stack_budget(value : Int64) -> Bool {
+  let mut step = 4L
+  while step <= 4_294_967_296L {
+    let units = value % step
+    let depth = value / step
+    if units > 0L &&
+      units <= MAX_STACK_UNITS &&
+      units < step / 2L &&
+      depth > 0L &&
+      depth <= MAX_CALL_DEPTH {
+      return true
+    }
+    step = step << 1
+  }
+  false
+}
+
+///|
 fn artifact_diagnostics(module_ : @types.Module) -> Diagnostics raise RunError {
   let invalid = RunError(
     @runner.RunFailure::input_error(
-      "invalid diagnostics-v1 or stack-v1 global layout",
+      "invalid diagnostics-v1 or stack global layout",
     ),
   )
   let first = module_.globals.length() - 5
   guard first >= 0 &&
     budget_value(module_.globals[first]) is Some(fuel) &&
     diagnostic_initializer(module_.globals[first + 1]) &&
-    diagnostic_initializer(module_.globals[first + 2]) &&
-    budget_value(module_.globals[first + 3]) is Some(units) &&
-    budget_value(module_.globals[first + 4]) is Some(depth) else {
+    diagnostic_initializer(module_.globals[first + 2]) else {
     raise invalid
   }
-  if fuel <= 0L || units <= 0L || depth <= 0L {
-    input_error("Fuel, stack and depth budgets must be positive")
+  if fuel <= 0L {
+    input_error("Fuel budget must be positive")
   }
-  if units > MAX_STACK_UNITS || depth > MAX_CALL_DEPTH {
-    input_error(
-      "budget outside the Linux wasmoon profile: stack \{units}/\{MAX_STACK_UNITS}, depth \{depth}/\{MAX_CALL_DEPTH}",
-    )
+  match (budget_value(module_.globals[first + 3]), module_.globals[first + 4]) {
+    (Some(units), stack_state) => {
+      if stack_state.type_.value_type is I64 &&
+        stack_state.type_.mutable &&
+        stack_state.init[:] is [@types.I64Const(depth)] {
+        if units <= 0L || depth <= 0L {
+          input_error("Fuel, stack and depth budgets must be positive")
+        }
+        if units > MAX_STACK_UNITS || depth > MAX_CALL_DEPTH {
+          input_error(
+            "budget outside the Linux wasmoon profile: stack \{units}/\{MAX_STACK_UNITS}, depth \{depth}/\{MAX_CALL_DEPTH}",
+          )
+        }
+      } else if stack_state.type_.value_type is I32 &&
+        stack_state.type_.mutable &&
+        stack_state.init[:] is [@types.I32Const(0)] {
+        if !valid_packed_stack_budget(units) {
+          input_error(
+            "budget outside the Linux wasmoon profile: packed Stack v2 limits",
+          )
+        }
+      } else {
+        raise invalid
+      }
+    }
+    _ => raise invalid
   }
   let imported = module_.imports
     .filter(fn(item) { item.desc is @types.ImportDesc::Global(_) })

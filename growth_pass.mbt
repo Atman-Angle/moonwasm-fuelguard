@@ -46,21 +46,28 @@ fn plan_growth(
     is_extern_table(ty)
   let mut grows_memory = false
   let mut grows_table = false
-  for facts in semantic.functions {
-    for instruction in facts.instructions {
-      match instruction.key {
+  let bodies = match wasm.code_sec {
+    Some(@lib.CodeSec(values)) => values
+    None => []
+  }
+  for i, _ in semantic.functions {
+    let @lib.Func(_, body) = bodies[i]
+    let mut unsupported_table_mutation = false
+    visit_instructions(body, fn(instruction) {
+      match instruction_key(instruction) {
         "memory.grow" => grows_memory = true
         "table.grow" => grows_table = true
         "table.copy" | "table.fill" | "table.init" | "table.set" =>
           if !extern_table {
-            return Err(
-              UnsupportedFeature(
-                "table mutation requires a defined externref table",
-              ),
-            )
+            unsupported_table_mutation = true
           }
         _ => ()
       }
+    })
+    if unsupported_table_mutation {
+      return Err(
+        UnsupportedFeature("table mutation requires a defined externref table"),
+      )
     }
   }
   let (memory_limit, table_limit) = match config {
@@ -151,13 +158,16 @@ fn plan_growth(
     None
   }
   let sites = Array::makei(semantic.functions.length(), fn(_) { [] })
-  for i, facts in semantic.functions {
+  for i, _ in semantic.functions {
     let mut site = fuel_plan[i].site_start
-    for instruction in facts.instructions {
-      if instruction.static_cost > 0L {
+    let @lib.Func(_, body) = bodies[i]
+    visit_instructions(body, fn(instruction) {
+      let key = instruction_key(instruction)
+      let cost = fuel_v1_rule(key).map(fn(rule) { rule.base }).unwrap_or(0L)
+      if cost > 0L {
         site += 1
       }
-      let helper = match instruction.key {
+      let helper = match key {
         "memory.grow" => memory
         "table.grow" => table
         _ => None
@@ -165,7 +175,7 @@ fn plan_growth(
       if helper is Some(target) {
         sites[i].push((target, site))
       }
-    }
+    })
   }
   Ok({ memory, table, sites, })
 }

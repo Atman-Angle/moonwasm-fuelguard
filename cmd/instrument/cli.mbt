@@ -106,7 +106,7 @@ fn parse_args(raw_args : Array[String]) -> Result[InstrumentOptions, String] {
   let mut stack_layout = false
   let mut profile : @core.InputProfile? = None
   let mut model : String? = None
-  let mut codegen : @core.CodegenLayout? = None
+  let mut codegen = false
   let mut input_path : String? = None
   let mut output_path : String? = None
   let mut report_path : String? = None
@@ -116,9 +116,20 @@ fn parse_args(raw_args : Array[String]) -> Result[InstrumentOptions, String] {
   let mut max_memory_pages : Int32? = None
   let mut max_table_elements : Int32? = None
   let allow_imports : Array[String] = []
+  let allow_import_pairs : Array[(String, String)] = []
   let mut index = 0
   while index < raw_args.length() {
     let argument = raw_args[index]
+    if argument == "--allow-import-pair" {
+      if index + 2 >= raw_args.length() {
+        return Err(
+          "--allow-import-pair requires a module name and a field name",
+        )
+      }
+      allow_import_pairs.push((raw_args[index + 1], raw_args[index + 2]))
+      index += 3
+      continue
+    }
     if argument == "--stack-layout" {
       if stack_layout {
         return Err("duplicate --stack-layout")
@@ -188,28 +199,41 @@ fn parse_args(raw_args : Array[String]) -> Result[InstrumentOptions, String] {
             }
           }
           "--codegen" => {
-            if codegen is Some(_) {
+            if codegen {
               return Err("duplicate --codegen")
             }
-            codegen = match value {
-              "p0" => Some(@core.P0)
-              "p1" => Some(@core.P1)
-              "p2" => Some(@core.P2)
-              "p2-prefix" => Some(@core.P2Prefix)
-              "join-span" => Some(@core.JoinSpan)
-              "join-span-cached" => Some(@core.JoinSpanCached)
-              "join-span-compact" => Some(@core.JoinSpanCompact)
-              "join-span-compact-v2" => Some(@core.JoinSpanCompactV2)
-              _ => return Err("unknown --codegen '\{value}'")
+            if value != @core.FUEL_V2_VERSION {
+              let label = if value.to_lower()
+                is ("p0"
+                | "p1"
+                | "p2"
+                | "p2-prefix"
+                | "join-span"
+                | "join-span-cached") ||
+                value.has_prefix("join-span-compact") {
+                "retired"
+              } else {
+                "unknown"
+              }
+              return Err(
+                "\{label} --codegen '\{value}'; use the default fuel-v2 layout with the original uninstrumented Wasm",
+              )
             }
+            codegen = true
           }
           "--cost-model" => {
             if model is Some(_) {
               return Err("duplicate --cost-model")
             }
-            if value != @core.fuel_v1_version &&
-              value != @core.JOIN_FUEL_VERSION {
-              return Err("unknown --cost-model '\{value}'")
+            if value != @core.FUEL_V2_VERSION {
+              let label = if value.has_prefix("fuel-v1") {
+                "retired"
+              } else {
+                "unknown"
+              }
+              return Err(
+                "\{label} --cost-model '\{value}'; use the default fuel-v2 model with the original uninstrumented Wasm",
+              )
             }
             model = Some(value)
           }
@@ -292,6 +316,7 @@ fn parse_args(raw_args : Array[String]) -> Result[InstrumentOptions, String] {
       max_memory_pages~,
       max_table_elements~,
       allowed_imports=allow_imports,
+      allowed_import_pairs=allow_import_pairs,
     ) {
     Ok(config) => config
     Err(error) => return Err("invalid guard limit: \{error.message()}")
@@ -309,20 +334,8 @@ fn parse_args(raw_args : Array[String]) -> Result[InstrumentOptions, String] {
       )
   }
   let selected = profile.unwrap_or(@core.ProductionV1)
-  let codegen = codegen.unwrap_or(
-    if model == Some(@core.JOIN_FUEL_VERSION) {
-      @core.JoinSpan
-    } else {
-      @core.P0
-    },
-  )
-  if model is Some(version) && version != codegen.fuel_model() {
-    return Err(
-      "--cost-model '\{version}' does not match --codegen fuel model '\{codegen.fuel_model()}'",
-    )
-  }
-  if !(codegen is @core.P0) && !(selected is @core.ProductionV1) {
-    return Err("shared or hybrid --codegen requires production-v1")
+  if (codegen || model is Some(_)) && !(selected is @core.ProductionV1) {
+    return Err("fuel-v2 requires --profile production-v1")
   }
   if selected is @core.ProductionV1 && stack is None {
     return Err(
@@ -332,7 +345,8 @@ fn parse_args(raw_args : Array[String]) -> Result[InstrumentOptions, String] {
   if selected is @core.Legacy && stack_layout {
     return Err("stack analysis requires production-v1 or fuel-growth-v1")
   }
-  if selected is @core.Legacy && allow_imports.length() > 0 {
+  if selected is @core.Legacy &&
+    (allow_imports.length() > 0 || allow_import_pairs.length() > 0) {
     return Err("--allow-import requires production-v1 or fuel-growth-v1")
   }
   if !(selected is @core.ProductionV1) && stack is Some(_) {
@@ -348,7 +362,6 @@ fn parse_args(raw_args : Array[String]) -> Result[InstrumentOptions, String] {
       guard_config,
       profile=selected,
       stack~,
-      codegen~,
     ),
   })
 }

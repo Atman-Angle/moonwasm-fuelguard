@@ -40,7 +40,7 @@ pub fn InstrumentError::message(self : Self) -> String {
     UnsupportedFeature(feature) => "unsupported input: \{feature}"
     ExportNameConflict(name) => "export name already exists: \{name}"
     InvalidStackLimits(units, depth) =>
-      "stack units and call depth must be positive (units=\{units}, depth=\{depth})"
+      "--max-stack-units and --max-call-depth must be positive 31-bit integers in 1..=\{MAX_PACKED_STACK_COUNTER} (units=\{units}, depth=\{depth})"
     StackAnalysisFailed(reason) => "stack audit failed: \{reason}"
     PipelineAuditFailed(reason) => "pipeline audit failed: \{reason}"
     InvalidTrapCode(code) => "invalid trap code: \{code}"

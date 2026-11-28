@@ -8,13 +8,13 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from integration.generated.check import CommandLog, file_hash, save_json
-from integration.generated.recipes import JOIN_LAYOUTS, SEED, generate
+from integration.generated.recipes import FUEL_V2, JOIN_LAYOUTS, SEED, generate
 
 A15_CASE_COUNT = 23
 from integration.policy.check import code_body
 
 
-def run(directory, codegen="p0"):
+def run(directory, codegen=FUEL_V2):
     log = CommandLog(directory / "commands.jsonl")
     target = ROOT / "_build/s17-reject"
     command, _ = log.run(["moon", "build", "--target", "wasm", "--debug", "cmd/instrument",
@@ -115,7 +115,7 @@ def run(directory, codegen="p0"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--codegen", choices=("p0", *JOIN_LAYOUTS), default="p0")
+    parser.add_argument("--codegen", choices=("p0", *JOIN_LAYOUTS, FUEL_V2), default=FUEL_V2)
     args = parser.parse_args()
     directory = args.out.resolve()
     try:

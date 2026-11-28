@@ -46,6 +46,7 @@ fn instrument(
 fn main {
   let args = @env.args()
   let (start, codegen) = match args.get(1) {
+    Some("--fuel-v2") => (2, @core.FuelV2)
     Some("--p1") => (2, @core.P1)
     Some("--p2") => (2, @core.P2)
     Some("--p2-prefix") => (2, @core.P2Prefix)

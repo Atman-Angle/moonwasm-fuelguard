@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from integration.fuel_oracle.oracle import Site, evaluate
-from integration.p1.check import JOIN_LAYOUTS
+from integration.generated.check import FUEL_V2_MARKER, JOIN_MARKERS
 from integration.policy.check import HEADER, code_body, section
 from integration.stack_pass import check as stack
 
@@ -13,7 +13,7 @@ runtime = stack.runtime
 OUT = runtime.acceptance_directory() or runtime.ROOT / "_build/s12"
 ENGINES = ("wasmoon", "wasmtime")
 MARKER = (b"production-v1|fuel-v1|diagnostics-v1|metering=per-instruction"
-          b"|growth=growth-v1|stack=stack-v1")
+          b"|growth=growth-v1|stack=stack-v2")
 MAX = stack.MAX
 
 
@@ -23,8 +23,10 @@ def instrument(name, source, **kwargs):
     summary = (OUT / f"instrument-{name}.stdout").read_text()
     assert "passes: FuelPass, GrowthPass, StackPass" in summary
     marker = (b"production-v1|fuel-v1.2|diagnostics-v1|metering=join-span"
-              b"|growth=growth-v1|stack=stack-v1|codegen=" +
-              JOIN_LAYOUTS[stack.CODEGEN].encode()) if stack.CODEGEN in JOIN_LAYOUTS else MARKER
+              b"|growth=growth-v1|stack=stack-v2|codegen=" +
+              JOIN_MARKERS[stack.CODEGEN]) if stack.CODEGEN in JOIN_MARKERS else MARKER
+    if stack.CODEGEN == "fuel-v2":
+        marker = FUEL_V2_MARKER
     assert "profile: production-v1" in summary and marker in target.read_bytes()
     assert runtime.sha256(source) == original
     return target, caps
@@ -93,7 +95,7 @@ def combined_growth():
         check = stack.trap_check(grow_call(1, 1), *expected) if expected else grow_result(1, 1, 1, 1)
         stack.run(f"combined-{name}", product, check)
 
-    for name, fuel, units, depth, memory, table, code, site in (
+    order_checks = (
         ("stack", MAX, exact_units - 1, 1, 0, 0, 4, 13),
         ("depth", MAX, exact_units, 1, 0, 0, 5, 13),
         ("fuel-before-call", 8, exact_units - 1, 1, 0, 0, 1, 13),
@@ -103,17 +105,32 @@ def combined_growth():
         ("table-before-dynamic", 28, exact_units, 2, 0, 2, 3, 8),
         ("table-unsigned", MAX, exact_units, 2, 0, -1, 3, 8),
         ("fuel-before-table", 27, exact_units, 2, 0, 2, 1, 8),
-    ):
+    )
+    if stack.CODEGEN == "fuel-v2":
+        order_checks = (
+            ("stack", MAX, exact_units - 1, 1, 0, 0, 4, 13),
+            ("depth", MAX, exact_units, 1, 0, 0, 5, 13),
+            ("fuel-before-call", 8, exact_units - 1, 1, 0, 0, 1, 10),
+            ("memory-before-dynamic", 28, exact_units, 2, 2, 0, 2, 5),
+            ("memory-unsigned", MAX, exact_units, 2, -1, 0, 2, 5),
+            ("fuel-before-memory", 27, exact_units, 2, 2, 0, 1, 4),
+            ("table-before-dynamic", 28, exact_units, 2, 0, 2, 3, 8),
+            ("table-unsigned", MAX, exact_units, 2, 0, -1, 3, 8),
+            ("fuel-before-table", 27, exact_units, 2, 0, 2, 1, 4),
+        )
+    for name, fuel, units, depth, memory, table, code, site in order_checks:
         product, _ = instrument(f"combined-{name}", source, fuel=fuel,
                                 units=units, depth=depth, flags=bounded)
         stack.run(f"combined-{name}", product,
                   stack.trap_check(grow_call(memory, table), code, site))
     # At size 2, a third attempted page is within policy limit 3 but fails at
     # the original maximum. The cost of that failed grow is still spent.
-    no_refund, _ = instrument("combined-no-refund", source, fuel=175,
+    fuel_v2 = stack.CODEGEN == "fuel-v2"
+    no_refund, _ = instrument("combined-no-refund", source, fuel=185 if fuel_v2 else 175,
                               units=exact_units, depth=2, flags=flags)
-    stack.run("combined-no-refund", no_refund, grow_result(1, 1, 1, 1),
-              stack.trap_check(grow_call(1, 0), 1, 6))
+    after_first = (grow_result(1, 0, -1, 2), stack.trap_check(grow_call(0, 0), 1, 10)) if fuel_v2 else (
+        stack.trap_check(grow_call(1, 0), 1, 6),)
+    stack.run("combined-no-refund", no_refund, grow_result(1, 1, 1, 1), *after_first)
     table_no_refund, _ = instrument("combined-table-no-refund", source, fuel=125,
                                     units=exact_units, depth=2, flags=flags)
     stack.run("combined-table-no-refund", table_no_refund, grow_result(1, 1, 1, 1),
@@ -282,7 +299,8 @@ def invalid_input():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--codegen", choices=("p0", "p1", "p2", *JOIN_LAYOUTS), default="p0")
+    parser.add_argument("--codegen", choices=("p0", "p1", "p2", *JOIN_MARKERS, "fuel-v2"),
+                        default="fuel-v2")
     stack.CODEGEN = parser.parse_args().codegen
     runtime.OUT = stack.OUT = OUT
     OUT.mkdir(parents=True, exist_ok=True)
@@ -296,7 +314,7 @@ def main():
     stack.build_instrument("build")
     source, complete, flags = combined_growth()
     bulk()
-    if stack.CODEGEN not in JOIN_LAYOUTS:
+    if stack.CODEGEN not in JOIN_MARKERS:
         control_flow()
     else:
         from integration.fuel_cache.oracle_cases import structural

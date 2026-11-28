@@ -5,7 +5,6 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -19,9 +18,10 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from integration.generated.recipes import (
-    CAPS, COUNT, JOIN_LAYOUTS, JOIN_SEED, JOIN_VERSION, SEED, VERSION, Recipe, generate,
+    CAPS, COUNT, FUEL_V2, JOIN_SEED, JOIN_VERSION, SPAN_LAYOUTS,
+    VERSION, Recipe, generate,
 )
-from bench.dataset import read_uleb
+from bench.dataset import instrumentation_markers
 
 STAGES = ["FuelPass", "GrowthPass", "StackPass"]
 SHARD_SIZE = 64
@@ -32,6 +32,8 @@ JOIN_MARKERS = {
     "join-span-compact": b"join-span-compact-v1",
     "join-span-compact-v2": b"join-span-compact-v2",
 }
+FUEL_V2_MARKER = (b"production-v1|fuel-v2|diagnostics-v1|metering=join-span"
+                  b"|growth=growth-v1|stack=stack-v2|codegen=fuel-v2-inline-v1")
 ENGINES = {
     "wasmtime": ["wasmtime", "wast", "-C", "parallel-compilation=n", "-W", "max-wasm-stack=524288"],
     "wasmoon": ["wasmoon", "test", "--show-success"],
@@ -129,22 +131,11 @@ def module_directive(path):
 
 
 def join_marker_matches(path, codegen):
-    # Called after independent wasm-tools validation, so lengths are bounded
-    # by the artifact and decoded section walks cannot escape it.
-    source = io.BytesIO(path.read_bytes())
-    source.seek(8)
-    markers = []
-    while tag := source.read(1):
-        length = read_uleb(source)
-        end = source.tell() + length
-        if tag == b"\x00":
-            name = source.read(read_uleb(source))
-            if name == b"fuelguard.instrumented":
-                markers.append(source.read(end - source.tell()))
-        source.seek(end)
+    if codegen == FUEL_V2:
+        return instrumentation_markers(path) == [FUEL_V2_MARKER]
     expected = (b"production-v1|fuel-v1.2|diagnostics-v1|metering=join-span"
-                b"|growth=growth-v1|stack=stack-v1|codegen=" + JOIN_MARKERS[codegen])
-    return markers == [expected]
+                b"|growth=growth-v1|stack=stack-v2|codegen=" + JOIN_MARKERS[codegen])
+    return instrumentation_markers(path) == [expected]
 
 
 def wast_lines(trial, path, protected, *, inject=False):
@@ -218,7 +209,7 @@ def engine_signature(result, trial):
     return None
 
 
-def run_shard(recipes, directory, worker, *, inject=False, codegen="p0"):
+def run_shard(recipes, directory, worker, *, inject=False, codegen=FUEL_V2):
     directory.mkdir()
     log = CommandLog(directory / "commands.jsonl")
     records = []
@@ -230,7 +221,7 @@ def run_shard(recipes, directory, worker, *, inject=False, codegen="p0"):
         wat.write_text(trial.wat + "\n", encoding="ascii")
         record = {
             "case_id": recipe.case_id, "gate_id": "A14", "status": "NOT_RUN",
-            "seed": recipe.seed, "generator": JOIN_VERSION if codegen in JOIN_LAYOUTS else VERSION,
+            "seed": recipe.seed, "generator": JOIN_VERSION if codegen in SPAN_LAYOUTS else VERSION,
             "recipe": asdict(recipe),
             "parent_wat_sha256": (digest(replace(recipe, mutated=False).trial().wat.encode("ascii"))
                                   if recipe.mutated else None),
@@ -300,7 +291,7 @@ def run_shard(recipes, directory, worker, *, inject=False, codegen="p0"):
         if command_out["exit_code"] != 0:
             fail(record, "validate_output", command_out, "instrumented bytes did not validate")
             continue
-        if codegen in JOIN_LAYOUTS and not join_marker_matches(path, codegen):
+        if codegen in SPAN_LAYOUTS and not join_marker_matches(path, codegen):
             fail(record, "verify_codegen", command_out, "artifact does not identify the requested layout")
             continue
         prepared.append((trial, record))
@@ -329,7 +320,7 @@ def run_shard(recipes, directory, worker, *, inject=False, codegen="p0"):
     return records, engines
 
 
-def run_corpus(directory, worker, recipes, jobs, *, inject=False, codegen="p0"):
+def run_corpus(directory, worker, recipes, jobs, *, inject=False, codegen=FUEL_V2):
     groups = [recipes[i:i + SHARD_SIZE] for i in range(0, len(recipes), SHARD_SIZE)]
     seen = set()
     status_counts = Counter()
@@ -377,7 +368,7 @@ def run_corpus(directory, worker, recipes, jobs, *, inject=False, codegen="p0"):
         except (OSError, ValueError) as error:
             save_json(reduction / "reduction.json", {"status": "BLOCKED", "reason": str(error)})
     summary = {
-        "generator": JOIN_VERSION if codegen in JOIN_LAYOUTS else VERSION,
+        "generator": JOIN_VERSION if codegen in SPAN_LAYOUTS else VERSION,
         "codegen": codegen, "seed": recipes[0].seed, "requested": len(recipes),
         "generated": sum(not item.mutated for item in recipes),
         "mutated": sum(item.mutated for item in recipes),
@@ -393,7 +384,7 @@ def run_corpus(directory, worker, recipes, jobs, *, inject=False, codegen="p0"):
                   "BLOCKED" if status_counts["BLOCKED"] else
                   "PASS" if executed == len(recipes) == COUNT else "NOT_RUN",
     }
-    if codegen in JOIN_LAYOUTS and recipes[0].seed == JOIN_SEED and len(recipes) == COUNT:
+    if codegen in SPAN_LAYOUTS and recipes[0].seed == JOIN_SEED and len(recipes) == COUNT:
         frozen = summary["input_set_sha256"] == JOIN_INPUT_SET
         summary["frozen_input_set_match"] = frozen
         if summary["status"] == "PASS" and (not frozen or controlled < 2727):
@@ -418,7 +409,7 @@ def locate_counterexample(records, engines):
     return None
 
 
-def minimize(recipe, directory, worker, *, inject=False, codegen="p0"):
+def minimize(recipe, directory, worker, *, inject=False, codegen=FUEL_V2):
     attempts = []
 
     def probe(candidate):
@@ -444,7 +435,7 @@ def minimize(recipe, directory, worker, *, inject=False, codegen="p0"):
                                 ("mutated", (False,) if recipe.mutated else ())):
         for value in alternatives:
             candidate = replace(best, **{field: value})
-            if len(candidate.trial().wat) > len(best.trial().wat) or value >= getattr(best, field):
+            if len(candidate.trial(codegen).wat) > len(best.trial(codegen).wat) or value >= getattr(best, field):
                 continue
             result = probe(candidate)
             if (result["status"] == "FAIL" and result["stage"] == original["stage"] and
@@ -460,7 +451,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("run", "replay", "minimize"))
     parser.add_argument("--out", type=Path)
-    parser.add_argument("--codegen", choices=("p0", "p1", "p2", "p2-prefix", *JOIN_LAYOUTS), default="p0")
+    parser.add_argument("--codegen", choices=(FUEL_V2,), default=FUEL_V2)
     parser.add_argument("--seed", type=int)
     parser.add_argument("--index", type=int, default=0)
     parser.add_argument("--recipe", type=Path, help="replay a JSON recipe saved by the reducer")
@@ -469,7 +460,7 @@ def main():
     parser.add_argument("--inject-failure", action="store_true",
                         help="test the checker with a deliberately wrong protected result for sample 0")
     args = parser.parse_args()
-    seed = args.seed if args.seed is not None else (JOIN_SEED if args.codegen in JOIN_LAYOUTS else SEED)
+    seed = args.seed if args.seed is not None else JOIN_SEED
     if not 1 <= args.limit <= COUNT or not 1 <= args.jobs <= 32:
         parser.error("limit must be 1–10000 and jobs must be 1–32")
     try:

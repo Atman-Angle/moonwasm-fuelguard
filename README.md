@@ -3,7 +3,7 @@
 [![Status: prototype](https://img.shields.io/badge/status-prototype-f59e0b?style=flat-square)](#current-status)
 [![Scope: Fuel, Growth, Stack](https://img.shields.io/badge/scope-Fuel%2C%20Growth%2C%20Stack-2563eb?style=flat-square)](#current-status)
 [![Target: wasm](https://img.shields.io/badge/target-wasm-7c3aed?style=flat-square)](#current-status)
-[![MoonBit](https://img.shields.io/badge/MoonBit-0.1.20261016-111827?style=flat-square)](https://www.moonbitlang.com/)
+[![MoonBit](https://img.shields.io/badge/MoonBit-1.0.0--rc1-111827?style=flat-square)](https://www.moonbitlang.com/blog/moonbit-1-0-rc)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-16a34a?style=flat-square)](LICENSE)
 
 Build-time fuel metering and resource guards for MoonBit WebAssembly modules.
@@ -15,37 +15,6 @@ adds no imports and requires no host-side fuel API.
 
 > FuelGuard is a resource-control tool, not a security sandbox. It does not limit
 > host imports, wall-clock time, or file and network access.
-
-## Production upgrade target (v3)
-
-The 2026-11-10 review requested finer metering, stack protection, and independent
-runtime tests. The current production-v1 pipeline combines i64 fuel accounting,
-growth guards and pre-call stack and depth limits. Production readiness and
-performance are pending their release gates.
-
-The v3 target adds versioned weighted metered blocks, checked i64 dynamic costs,
-pre-call abstract stack and depth limits, growth guards, failure-only site
-reporting, and reproducible manifests. Wasmoon remains the Linux product runner;
-Wasmtime becomes a required independent test runtime. Production features are
-explicitly allowlisted; mutable/escaping funcref tables are excluded initially.
-S01 froze the allowlist against four real MoonBit artifacts. As of S25
-(2026-11-18), every SIMD instruction and `v128` value type is explicitly
-refused per the application scope, and the benchmark workloads were rebuilt
-with self-contained scalar implementations that contain no SIMD. See the
-[support matrix](docs/implementation/support-matrix.md)
-and [environment lock](docs/implementation/environment-lock.md).
-
-FuelGuard will implement its own MoonBit analysis, metering, stack/growth rewrites
-and P0/P1/P2 code generators. Upstream instrumentation projects are references,
-not production backends. Starshine remains the codec/validator dependency.
-See the [project performance design](docs/12_FuelGuard高性能实现方案.md).
-
-The S20 tuning comparison measured inline, shared-helper and hybrid layouts
-with the same semantics. All three exceeded the performance gates in the
-[acceptance plan](docs/09_验证与验收计划.md). See the [S20 results](docs/evidence/S20.md).
-The CLI defaults to production-v1, which requires
-both `--max-stack-units` and `--max-call-depth`. Use `--stack-layout` to inspect
-the audited per-function costs.
 
 ## Why FuelGuard
 
@@ -64,35 +33,49 @@ to Wasmtime.
 
 ## Current status
 
+[Production specification v4](docs/14_FuelGuard生产规格_v4.md) is the sole
+implementation and acceptance specification. The current checkout passed the
+Linux correctness and delivery checks. S55 records the historical performance
+results. See S63 for the current candidate's performance retest.
+[S62 correctness evidence](docs/evidence/S62.md) · [S63 performance evidence](docs/evidence/S63.md)
+
+See the [v4 project status](docs/project-status.md) for the A20 construction
+retest and the remaining release tasks.
+
+The table describes the existing prototype and its historical verification.
+The CLI defaults to the `production-v1` profile, which requires both
+`--max-stack-units` and `--max-call-depth`. Use `--stack-layout` to inspect
+the per-function costs.
+
 | Area | Status |
 | --- | --- |
 | Input policy | Rejects GC types, multiple memories/tables, and reserved exports |
 | Decode / validate / encode | Implemented with staged errors |
-| Pass API and pipeline | Fixed validation pipeline; third-party passes can be inserted |
-| FuelPass | The CLI uses P0 inline debit checks when no layout is specified. Production-v1 also accepts `--codegen p1` for shared checks and `--codegen p2` for the static hybrid candidate. |
+| Pass API and pipeline | The built-in pipeline applies Fuel, Growth, and Stack. Third-party passes are experimental. Standalone `GuardPass` returns `NotImplemented` for enabled guard settings. |
+| FuelPass | Production-v1 uses a single Fuel v2 layout with weighted span debits. |
 | `instrument` CLI | Wasm file pipeline for Fuel, Growth, and Stack. Use a new output path for each run. |
 | Real MoonBit fixture | Built, instrumented, and checked end to end |
 | Growth guards | CLI caps defined wasm32 memory and externref table growth. The respective grow instructions require explicit limits. |
 | Stack protection | Call-site stack and depth budgets with export, start, and fixed-table wrappers. [S11 evidence](docs/evidence/S11.md) · [S12 evidence](docs/evidence/S12.md) |
 | Native `run` adapter | Linux x86_64 with wasmoon 0.18.0, trap diagnostics, and instance retirement. [S13 evidence](docs/evidence/S13.md) |
 | Runtime smoke checks | Linux S02 verified export and initialization traps on wasmoon and Wasmtime |
-| Named differential corpus and demo | S16 checks original and protected Wasm on wasmoon and Wasmtime. [S16 evidence](docs/evidence/S16.md) |
-| Generated corpus and unified acceptance | S17 validates 10,000 distinct inputs and reports all 24 gates. [S17 evidence](docs/evidence/S17.md) |
-| Performance and release gates | Pending |
-| mooncakes release | Not published |
+| Named differential corpus and demo | 69 named cases, including 24 control-flow or stack boundaries, and F0–F3 passed on wasmoon and Wasmtime. [S35 evidence](docs/evidence/S35.md) |
+| Generated corpus and unified acceptance | 10,000 distinct inputs were instrumented, independently validated, and executed with Fuel v2 in both engines. [S35 evidence](docs/evidence/S35.md) |
+| Mooncakes release | The public 0.2.1 CLI runs through `moonx`. This checkout declares a separate 0.2.2 candidate. [Package and installation evidence](docs/evidence/S70.md) |
 
 ## Quick start
 
-Quick start requires MoonBit, Git, and a POSIX shell. S12/S13 tested MoonBit
-`0.1.20261016` on Windows for the Wasm packages and `0.1.20261104` on Linux
-for the native runner.
+Quick start requires MoonBit 1.0 RC, Git, Python 3, and a POSIX shell. For the
+fixed toolchain and package installation, see the
+[0.2.0 migration and installation guide](docs/implementation/migration-0.2.0.md).
+
+Run these commands from the root of the candidate checkout or its extracted
+local source package. For a fresh Mooncakes index, start with `moon update`.
 
 ```bash
-git clone https://github.com/Atman-Angle/moonwasm-fuelguard.git
-cd moonwasm-fuelguard
-
-moon check --target wasm --deny-warn
-moon test --target wasm
+python3 -B scripts/prepare-dependencies.py .
+moon check --frozen --target wasm --deny-warn
+moon test --frozen --target wasm
 ```
 
 Instrument the included real MoonBit fixture:
@@ -112,9 +95,13 @@ moon run cmd/instrument --target wasm -- \
 
 The CLI stages and verifies files in private subdirectories of their destinations, then
 publishes the Wasm and finally the optional manifest with no replacement.
-`--report` writes a static JSON manifest with the input and output SHA-256,
-versioned configuration, actual pass order, appended indexes, and original
-instruction coordinates. [Manifest format](docs/implementation/manifest-v1.md)
+`--report` writes a JSON manifest with the input and output SHA-256, model and
+layout versions, configuration, and a determinism declaration. The verifier
+rebuilds the static Fuel v2 span table from the Wasm guards.
+[Manifest format](docs/implementation/manifest-v2.md)
+
+When migrating a command that selects an older codegen layout or fuel model,
+remove those flags and rebuild with the original, uninstrumented Wasm.
 
 To check a delivered pair before use:
 
@@ -129,10 +116,14 @@ this operation. The Windows Moonrun host can publish to the tested NTFS drive.
 Run the quality checks:
 
 ```bash
-bash fixtures/hello/build.sh
 bash scripts/check-e2e.sh
-bash scripts/check-cli-failures.sh
+moon test --target wasm
 ```
+
+To rebuild a SIMD-free example with MoonBit 1.0 RC, use the scalar demo in the
+[migration guide](docs/implementation/migration-0.2.0.md). The RC emits SIMD
+when rebuilding the separate hello fixture, so the quick start uses the
+included hello binary.
 
 In `production-v1`, specify `--max-memory-pages` and `--max-table-elements` for
 every corresponding resource present in the input. A module whose initial size exceeds a configured
@@ -140,16 +131,17 @@ limit is rejected before output. The original Wasm maximum remains in force, so
 a grow within the configured limit can still return `-1` and consume fuel.
 
 Production-v1 matches imports by exact module and field. Use one dot to
-separate two nonempty names in `--allow-import module.field`. Names containing
-a dot cannot be added via this CLI. Use `--profile fuel-growth-v1` to migrate
+separate two nonempty names in `--allow-import module.field`. Use
+`--allow-import-pair <module> <field>` when either name contains a dot.
+Use `--profile fuel-growth-v1` to migrate
 commands that used Fuel and Growth with the production input checks before S12.
 This mode can report a stack layout and emits its own profile marker. Use
 `--profile legacy` for the earlier explicitly marked compatibility path.
 Instructions without a `fuel-v1` price in a function body are rejected in this mode.
 Both compatibility paths run without runtime stack or depth limits.
 
-Use `--profile fuel-growth-v1 --stack-layout` to inspect per-function `C` before
-choosing production-v1 stack and depth limits. A trapped instance must be
+Use production-v1 with `--stack-layout` to inspect the Fuel v2 per-function
+`C` values while tuning stack and depth limits. A trapped instance must be
 discarded. [S11 stack evidence](docs/evidence/S11.md) · [S12 pipeline evidence](docs/evidence/S12.md)
 
 ## How it works
@@ -180,6 +172,14 @@ Core invariants:
 
 The diagnostic exports are `__moonwasm_trap_code` and `__moonwasm_trap_site`.
 Codes `1`–`5` denote Fuel, memory growth, table growth, stack unit and logical depth failures.
+Use the original and protected files plus their manifest to resolve a runner site.
+
+```bash
+fuelguard-instrument resolve-site original.wasm protected.wasm --report protected.json 33
+```
+
+The library exposes the same production numbering through `Pipeline::plan`
+and `resolve_production_site`. Keep the original Wasm with each budgeted artifact.
 
 ## CLI layout
 
@@ -188,11 +188,17 @@ Codes `1`–`5` denote Fuel, memory growth, table growth, stack unit and logical
 | Entry | Target | Responsibility |
 | --- | --- | --- |
 | `cmd/instrument` | wasm | File pipeline, moonx-compatible instrumentation |
+| `fuelguard-instrument` | Linux/glibc | Installed launcher for the Wasm CLI with per-process allocator settings |
 | `cmd/run` | Linux x86_64 native | Embedded wasmoon execution and trap reporting |
+
+On Linux, use the installed `fuelguard-instrument` command for local
+instrumentation. It starts the sibling `instrument.wasm` with the allocator
+settings used in the A20 construction retest. [Installation guide](docs/implementation/migration-0.2.0.md)
 
 ```bash
 moon run cmd/instrument --target wasm -- --help
-(cd cmd/run && moon run --target native . -- --help)
+python3 -B scripts/prepare-dependencies.py cmd/run
+(cd cmd/run && moon run --frozen --target native . -- --help)
 ```
 
 Run only trusted artifacts from the built-in production-v1 pipeline. The marker
@@ -205,7 +211,7 @@ stack units and 128 logical calls under the S13 tested profile.
 ```bash
 ulimit -s 8192
 cd cmd/run
-moon run --target native --release . -- ../../_build/hello.fuel.wasm \
+moon run --frozen --target native --release . -- ../../_build/hello.fuel.wasm \
   --wasi --allow-import wasi_snapshot_preview1.fd_write --wasi-stdout
 ```
 
@@ -258,7 +264,8 @@ Keep temporary tools, probes, inventory output, and instrumented copies under
 Run the S16 named corpus and MoonBit demo on x86_64 Linux with the pinned
 engines. See the [reproduction guide](integration/corpus/README.md).
 
-Run the unified acceptance entry with `python3 -B integration/acceptance/check.py`.
+To reproduce the Fuel v2 correctness checks, run
+`python3 -B integration/acceptance/check.py --group correctness --group generated --group rejections`.
 See the [acceptance guide](integration/acceptance/README.md) for gate groups,
 JSON evidence, and generated-case replay.
 
@@ -286,46 +293,19 @@ Windows native tests are not supported: starshine's native trace backend uses
 - Stack units are abstract. Runtime stack and depth protection is verified under the pinned engines and tested settings.
 - The Linux runner uses wasmoon 0.18.0 and reports resource codes and sites
   from the live Store before discarding a trapped instance.
-- Performance and public release gates are pending.
 - The tool does not provide instruction-level gas equivalence with Wasmtime.
 - The tool is not a sandbox and does not protect against malicious host imports.
 
-## Roadmap
-
-- [x] Prototype input checks, Pass API, validation pipeline and P0 i64 FuelPass
-- [x] Prototype instrument CLI and real MoonBit fixture
-- [x] S01 production-v1 feature matrix, provisional input caps, three real workloads
-- [x] Independent dual-runtime harness (S02, Linux environment verified)
-- [x] Versioned weighted blocks and checked dynamic costs
-- [x] S08 memory and externref table growth guards
-- [x] S09 production-v1 input limits and explicit import policy
-- [x] S10 typed stack layout audit
-- [x] S11 pre-call stack limits and export/start/fixed-table entry wrappers
-- [x] S12 integrated Fuel/Growth/Stack pipeline and invariant audit
-- [x] S13 Linux wasmoon runner, trap diagnostics and instance retirement
-- [x] S14 production CLI, deterministic manifest and original instruction site mapping
-- [x] S15 recoverable output publication and pair verification
-- [x] S16 named dual-engine corpus and MoonBit budget demo
-- [x] S17 reproducible generated corpus and unified acceptance
-- [ ] Full-protection benchmark gates
-- [ ] Package migration, moonx verification and release preparation
-
-See the [v3 implementation plan](docs/07_任务分片_MoonWasm_Instrument.md).
-Completed prototype tasks do not certify the v3 implementation.
-
 ## Documentation
 
-- [Requirements](docs/05_需求定稿_MoonWasm_Instrument.md)
-- [Architecture](docs/06_架构设计_MoonWasm_Instrument.md)
-- [Task breakdown](docs/07_任务分片_MoonWasm_Instrument.md)
-- [Review response and decisions](docs/08_官方反馈与升级决策.md)
-- [Verification and release gates](docs/09_验证与验收计划.md)
+- [Production specification v4, including acceptance and the archive index](docs/14_FuelGuard生产规格_v4.md)
+- [V4 task evidence convention](docs/evidence/S30.md)
+- [Historical review response and decisions](docs/08_官方反馈与升级决策.md)
 - [Upstream references and performance decisions](docs/10_成熟项目参考与性能决策.md)
 - [Acceptance report template](docs/11_验收报告模板.md)
-- [FuelGuard high-performance implementation design](docs/12_FuelGuard高性能实现方案.md)
-- [Task prompts and execution guide](docs/13_任务提示词使用指南.md)
-- [production-v1 support matrix](docs/implementation/support-matrix.md)
-- [Environment lock, versions and migration](docs/implementation/environment-lock.md)
+- [Historical v3 task breakdown](docs/07_任务分片_MoonWasm_Instrument.md)
+- [Prototype support matrix](docs/implementation/support-matrix.md)
+- [Historical environment lock, versions and migration](docs/implementation/environment-lock.md)
 - [S01 evidence](docs/evidence/S01.md)
 
 ## License
@@ -335,5 +315,6 @@ Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE), and [THIRD_PARTY.md](THIRD
 The project references the instrumentation ideas of
 [paritytech/wasm-instrument](https://github.com/paritytech/wasm-instrument),
 [Binaryen](https://github.com/WebAssembly/binaryen), and Wasmtime/Wasmer without
-copying their code. Parsing, validation, and encoding are provided by
-[starshine](https://github.com/jtenner/starshine-mb).
+copying their code. Parsing, validation, and encoding are provided by the
+published [FuelGuard codec](https://github.com/Atman-Angle/fuelguard-wasm-codec), a
+MoonBit RC compatible subset derived from Starshine 0.3.0.

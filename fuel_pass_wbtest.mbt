@@ -113,6 +113,80 @@ test "fuel pass charges the function entry and adds one temp local" {
 }
 
 ///|
+test "fuel cache reload is skipped only for direct unmetered targets" {
+  let metered_functions = [true, true, false]
+  assert_true(
+    call_can_change_fuel(
+      @lib.Instruction::call(@lib.FuncIdx::new(0U)),
+      metered_functions,
+    ),
+  )
+  assert_true(
+    call_can_change_fuel(
+      @lib.Instruction::call(@lib.FuncIdx::new(1U)),
+      metered_functions,
+    ),
+  )
+  assert_false(
+    call_can_change_fuel(
+      @lib.Instruction::call(@lib.FuncIdx::new(2U)),
+      metered_functions,
+    ),
+  )
+  assert_true(
+    call_can_change_fuel(
+      @lib.Instruction::call(@lib.FuncIdx::new(3U)),
+      metered_functions,
+    ),
+  )
+  assert_true(
+    call_can_change_fuel(
+      @lib.Instruction::call_indirect(
+        @lib.TypeIdx::new(0U),
+        @lib.TableIdx::new(0U),
+      ),
+      metered_functions,
+    ),
+  )
+}
+
+///|
+test "Fuel v2 cache can cover dynamic-cost functions with multiple spans" {
+  assert_false(fuel_cache_profitable(1, 0, true))
+  assert_false(fuel_cache_profitable(2, 1, false))
+  assert_true(fuel_cache_profitable(3, 1, true))
+  assert_true(fuel_cache_profitable(3, 0, false))
+}
+
+///|
+test "fuel cache marks callers of metered functions as balance-changing" {
+  let function_type = @lib.RecType::new(
+    @lib.SubType::comp_type(@lib.CompType::func([], [])),
+  )
+  let wasm_module = @lib.Module::new(
+    type_sec=Some(@lib.TypeSec::new([function_type])),
+    func_sec=Some(
+      @lib.FuncSec::new([@lib.TypeIdx::new(0U), @lib.TypeIdx::new(0U)]),
+    ),
+    code_sec=Some(
+      @lib.CodeSec::new([
+        @lib.Func::new(
+          @lib.Locals::empty(),
+          @lib.Expr::new([@lib.Instruction::call(@lib.FuncIdx::new(1U))]),
+        ),
+        @lib.Func::new(
+          @lib.Locals::empty(),
+          @lib.Expr::new([@lib.Instruction::nop()]),
+        ),
+      ]),
+    ),
+  )
+  let changing = fuel_changing_functions(wasm_module, [false, true])
+  assert_true(changing[0])
+  assert_true(changing[1])
+}
+
+///|
 test "fuel pass charges every loop body including nested loops" {
   let wasm_module = function_module([], [], [
     void_loop([@lib.Instruction::nop()]),

@@ -54,7 +54,7 @@ async fn instrument_file(
     guard result.manifest_details() is Some(details) else {
       return Err("built-in pipeline did not provide manifest details")
     }
-    Some((path, manifest_bytes(input, encoded, details, result.stages())))
+    Some((path, manifest_bytes(input, encoded, details)))
   } else {
     None
   }

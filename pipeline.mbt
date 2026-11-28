@@ -18,12 +18,14 @@ pub fn Pipeline::builtin(config : InstrumentConfig) -> Self {
 fn check_pipeline_config(
   config : InstrumentConfig,
 ) -> Result[Unit, InstrumentError] {
-  if !(config.codegen() is P0) && !(config.profile() is ProductionV1) {
-    return Err(
-      UnsupportedFeature("shared or hybrid codegen requires production-v1"),
-    )
-  }
   if config.profile() is ProductionV1 {
+    if !(config.codegen() is FuelV2) {
+      return Err(
+        UnsupportedFeature(
+          "retired production codegen; use fuel-v2 with the original uninstrumented Wasm",
+        ),
+      )
+    }
     if config.stack_config() is None {
       return Err(
         UnsupportedFeature(
@@ -31,6 +33,8 @@ fn check_pipeline_config(
         ),
       )
     }
+  } else if !(config.codegen() is P0) {
+    return Err(UnsupportedFeature("fuel-v2 requires production-v1"))
   } else if config.stack_config() is Some(_) {
     return Err(UnsupportedFeature("stack limits require production-v1"))
   }
@@ -59,16 +63,38 @@ pub fn Pipeline::run(
   if fuel_only {
     guard self.config is Some(config) &&
       config.profile() is ProductionV1 &&
-      config.codegen() is P0 &&
+      config.codegen() is FuelV2 &&
       !manifest else {
       return Err(
         UnsupportedFeature(
-          "fuel-only benchmark requires production-v1 P0 settings without manifest",
+          "fuel-only benchmark requires production-v1 fuel-v2 settings without manifest",
         ),
       )
     }
   }
-  if self.config is Some(config) {
+  if check_pipeline_input(self.config, wasm_module, stage) is Err(error) {
+    return Err(error)
+  }
+  match self.config {
+    Some(config) => run_builtin(config, wasm_module, manifest, fuel_only, stage)
+    None => run_experimental(self.passes, wasm_module, stage)
+  }
+}
+
+///|
+fn check_pipeline_input(
+  config_opt : InstrumentConfig?,
+  wasm_module : @lib.Module,
+  stage : (String) -> Unit,
+) -> Result[Unit, InstrumentError] {
+  if config_opt is Some(config) {
+    if config.codegen() is FuelV2 &&
+      wasm_module.custom_secs.any(fn(section) {
+        let @lib.CustomSec(name, _) = section
+        name == fuel_span_proof_name()
+      }) {
+      return Err(UnsupportedFeature("reserved FuelGuard span proof section"))
+    }
     if check_pipeline_config(config) is Err(error) {
       return Err(error)
     }
@@ -87,10 +113,7 @@ pub fn Pipeline::run(
   if check_input(wasm_module) is Err(error) {
     return Err(error)
   }
-  match self.config {
-    Some(config) => run_builtin(config, wasm_module, manifest, fuel_only, stage)
-    None => run_experimental(self.passes, wasm_module, stage)
-  }
+  Ok(())
 }
 
 ///|
@@ -134,15 +157,26 @@ fn run_experimental(
 }
 
 ///|
-fn run_builtin(
+priv struct BuiltinPlan {
+  semantic : SemanticPlan
+  fuel : Array[FuelFunctionPlan]
+  growth : GrowthPlan
+  stack : StackPlan?
+  charge_helper : @lib.FuncIdx?
+  join_shared : @lib.FuncIdx?
+  fuel_helpers : Int32
+  site_count : Int32
+}
+
+///|
+fn plan_builtin(
   config : InstrumentConfig,
   source : @lib.Module,
-  manifest : Bool,
   fuel_only : Bool,
   stage : (String) -> Unit,
-) -> Result[PassResult, InstrumentError] {
+) -> Result[BuiltinPlan, InstrumentError] {
   // The built-in plans derive production site IDs from the function facts.
-  let semantic = analyze_semantic_impl(source, false, stage)
+  let semantic = analyze_semantic_impl(source, false, false, stage)
   stage("rewrite_plan")
   let sites = config.stack_config().map(fn(_) { plan_stack_sites(source) })
   let codegen = config.codegen()
@@ -181,13 +215,109 @@ fn run_builtin(
   }
   let stack_plan = match sites {
     Some(_) if fuel_only => None
-    Some(sites) =>
-      match plan_stack(source, sites, growth_plan, fuel_plan, fuel_helpers~) {
+    Some(sites) if config.stack_config() is Some(limits) =>
+      match
+        plan_stack(source, sites, growth_plan, fuel_plan, limits, fuel_helpers~) {
         Ok(plan) => Some(plan)
         Err(error) => return Err(error)
       }
+    Some(_) =>
+      return Err(PipelineAuditFailed("Stack limits disappeared after planning"))
     None => None
   }
+  Ok({
+    semantic,
+    fuel: fuel_plan,
+    growth: growth_plan,
+    stack: stack_plan,
+    charge_helper,
+    join_shared,
+    fuel_helpers,
+    site_count,
+  })
+}
+
+///|
+/// Inspect the built-in production plan before applying a pass. Local counts
+/// describe Fuel staging before subsequent local coalescing.
+pub fn Pipeline::plan(
+  self : Self,
+  source : @lib.Module,
+) -> Result[InstrumentPlan, InstrumentError] {
+  guard self.config is Some(config) && config.profile() is ProductionV1 else {
+    return Err(
+      UnsupportedFeature("planning requires a built-in production-v1 pipeline"),
+    )
+  }
+  let stage = fn(_) { () }
+  if check_pipeline_input(self.config, source, stage) is Err(error) {
+    return Err(error)
+  }
+  let plan = match plan_builtin(config, source, false, stage) {
+    Ok(plan) => plan
+    Err(error) => return Err(error)
+  }
+  guard plan.stack is Some(stack) else {
+    return Err(PipelineAuditFailed("production stack plan is missing"))
+  }
+  let semantic = match production_semantic_plan(source, stack.sites) {
+    Ok(semantic) => semantic
+    Err(error) => return Err(error)
+  }
+  let functions = semantic.functions.mapi(fn(index, facts) {
+    let row = plan.fuel[index]
+    let entry = stack.sites.entries[facts.function_index]
+    let site_ids = if entry == 0 { [] } else { [entry] }
+    for site in (row.site_start + 1)..<(row.site_end + 1) {
+      site_ids.push(site)
+    }
+    {
+      function_index: facts.function_index,
+      signature_type_index: facts.type_index,
+      template_id: config.codegen().version(),
+      appended_local_count: row.appended_locals.length(),
+      output_capacity: facts.instruction_count + 8,
+      site_ids,
+    }
+  })
+  let index = semantic.module_index
+  Ok({
+    semantic,
+    functions,
+    added_function_count: plan.fuel_helpers +
+    plan.growth.helper_count() +
+    stack.wrappers.length() +
+    1,
+    added_global_count: 5,
+    first_added_function_index: index.function_count(),
+    first_added_global_index: index.imported_global_count +
+    index.defined_global_count,
+  })
+}
+
+///|
+fn run_builtin(
+  config : InstrumentConfig,
+  source : @lib.Module,
+  manifest : Bool,
+  fuel_only : Bool,
+  stage : (String) -> Unit,
+) -> Result[PassResult, InstrumentError] {
+  let plan = match plan_builtin(config, source, fuel_only, stage) {
+    Ok(plan) => plan
+    Err(error) => return Err(error)
+  }
+  let {
+    semantic,
+    fuel: fuel_plan,
+    growth: growth_plan,
+    stack: stack_plan,
+    charge_helper,
+    join_shared,
+    fuel_helpers,
+    site_count,
+  } = plan
+  let codegen = config.codegen()
   stage("fuel_state")
   let (fuel, fuel_note) = match
     emit_fuel(
@@ -214,6 +344,8 @@ fn run_builtin(
     Ok(result) => result
     Err(error) => return Err(error)
   }
+  // Later passes and audits use FuelState metadata, not its Fuel output module.
+  let fuel = { ..fuel, wasm_module: source, }
   if fuel_only {
     stage("validate_pipeline_output")
     if validate_wasm(growth.output(), "fuel-only output") is Err(error) {
@@ -235,16 +367,27 @@ fn run_builtin(
   let output = if (stack_plan, config.stack_config())
     is (Some(plan), Some(limits)) {
     stage("stack_rewrite")
-    match
+    let rewritten = if codegen is FuelV2 {
+      apply_stack_v2(
+        growth.output(),
+        source,
+        fuel,
+        fuel_plan,
+        plan,
+        limits,
+        stage,
+      )
+    } else {
       apply_stack(
         growth.output(),
         fuel,
         plan,
         limits,
-        packed=codegen.uses_packed_stack(),
         reuse_checked_bound=codegen is JoinSpanCompactV2,
         stage~,
-      ) {
+      )
+    }
+    match rewritten {
       Ok(result) => {
         stages.push(result.pass_name())
         notes.append(result.notes())
@@ -259,12 +402,42 @@ fn run_builtin(
   let stack_layout = if config.profile() is Legacy {
     []
   } else {
+    if stack_plan is Some(plan) {
+      stage("audit_stack_checks")
+      let audit = if codegen is FuelV2 {
+        match config.stack_config() {
+          Some(limits) =>
+            audit_stack_v2(
+              growth.output(),
+              source,
+              output,
+              fuel,
+              fuel_plan,
+              plan,
+              limits,
+            )
+          None => Err(PipelineAuditFailed("Stack v2 limits are missing"))
+        }
+      } else {
+        audit_stack_checks(growth.output(), output, fuel, plan)
+      }
+      match audit {
+        Ok(proofs) => notes.append(proofs)
+        Err(error) => return Err(error)
+      }
+    }
     if audit_pipeline(source, fuel, output, fuel_plan, growth_plan, stack_plan)
       is Err(error) {
       return Err(error)
     }
     match finalize_stack_layout(source, output, stage~) {
       Ok(layout) => {
+        if codegen is FuelV2 && stack_plan is Some(plan) {
+          if audit_fuel_v2_stack_layout(layout, fuel, growth_plan, plan)
+            is Err(error) {
+            return Err(error)
+          }
+        }
         notes.push(
           "stack audit: \{stack_model_version}, functions=\{layout.length()}",
         )
@@ -272,6 +445,76 @@ fn run_builtin(
       }
       Err(error) => return Err(error)
     }
+  }
+  let (output, stack_layout) = if config.profile() is ProductionV1 &&
+    codegen is FuelV2 {
+    stage("local_coalescing")
+    let optimized = merge_module_locals(output) catch {
+      StageRewriteError(reason) => return Err(PipelineAuditFailed(reason))
+    }
+    stage("validate_local_coalescing")
+    if validate_wasm(optimized, "local coalescing") is Err(error) {
+      return Err(error)
+    }
+    let inlined = if fuel.join_failure is Some(failure) {
+      let inlined = inline_fuel_v2_leaves(optimized, fuel, fuel_plan.length()) catch {
+        StageRewriteError(reason) => return Err(PipelineAuditFailed(reason))
+      }
+      if inlined is Some(product) &&
+        product.code_sec is Some(@lib.CodeSec(functions)) {
+        let restored = restore_fuel_v2_inline_leaves(
+          product,
+          functions,
+          fuel_plan.length(),
+          fuel.fuel_global,
+          failure,
+        ) catch {
+          StageRewriteError(reason) => return Err(PipelineAuditFailed(reason))
+        }
+        guard restored is Some(restored) &&
+          @binary.encode_module(restored) is Ok(restored_bytes) &&
+          @binary.encode_module(optimized) is Ok(audited_bytes) &&
+          restored_bytes == audited_bytes else {
+          return Err(
+            PipelineAuditFailed(
+              "Fuel v2 inline leaf reconstruction differs from audited code",
+            ),
+          )
+        }
+      }
+      inlined
+    } else {
+      None
+    }
+    let audit_layout = fn(candidate, record_stage) {
+      let layout = match
+        finalize_stack_layout(source, candidate, stage=fn(name) {
+          if record_stage {
+            stage("post_local_coalescing_" + name)
+          }
+        }) {
+        Ok(layout) => layout
+        Err(error) => return Err(error)
+      }
+      if stack_plan is Some(plan) &&
+        audit_fuel_v2_stack_layout(layout, fuel, growth_plan, plan)
+        is Err(error) {
+        return Err(error)
+      }
+      Ok(layout)
+    }
+    let candidate = inlined.unwrap_or(optimized)
+    match audit_layout(candidate, true) {
+      Ok(layout) => (candidate, layout)
+      Err(_) if inlined is Some(_) =>
+        match audit_layout(optimized, false) {
+          Ok(layout) => (optimized, layout)
+          Err(error) => return Err(error)
+        }
+      Err(error) => return Err(error)
+    }
+  } else {
+    (output, stack_layout)
   }
   stage("artifact_marker")
   let profile = match config.profile() {
@@ -281,6 +524,11 @@ fn run_builtin(
   }
   let payload = builtin_artifact_marker(config.profile(), codegen)
   let sections = output.custom_secs.copy()
+  if codegen is FuelV2 {
+    sections.push(
+      fuel_span_proof(fuel_plan, semantic.module_index.imported_function_count),
+    )
+  }
   sections.push(
     @lib.CustomSec::new(@lib.Name::from_string(instrument_marker), payload),
   )
@@ -298,11 +546,7 @@ fn run_builtin(
     },
   )
   let manifest_details = if manifest {
-    Some(
-      builtin_manifest_details(
-        config, semantic, source, output, fuel_plan, sites, profile,
-      ),
-    )
+    Some(builtin_manifest_details(config, profile))
   } else {
     None
   }

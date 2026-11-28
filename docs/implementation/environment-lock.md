@@ -2,6 +2,7 @@
 
 更新日期：2026-11-18。S01/S02 开发与运行环境，以及 S18 性能参考环境均有实际测量。
 实测命令与输出见 [S01 证据](../evidence/S01.md) 和 [S02 证据](../evidence/S02.md)。
+本文记录原型环境和 v3 迁移计划。v4 交付与验收见 [FuelGuard 生产规格 v4](../14_FuelGuard生产规格_v4.md)。
 
 ## 1. 已实测的开发环境
 
@@ -25,11 +26,11 @@
 
 | 用途 | 模块 | 版本 | 备注 |
 | --- | --- | --- | --- |
-| 插桩核心 codec/validator | `jtenner/starshine` | 0.3.0 | `moon.mod` 精确版本；解析/验证/编码 |
+| 插桩核心 codec/validator | `Atman-Angle/fuelguard-codec` | 0.1.1 | `moon.mod` 精确版本；Starshine 0.3.0 的 MoonBit RC 兼容子集 |
 | starshine 传递依赖 | `moonbitlang/x` | 0.5.1 | `moon tree` 实测 |
 | F1/F3 负载 | `moonbitlang/x` | 0.5.7 | `json5`、`crypto` 包 |
 | F2 负载 | `bobzhang/lisp_interpreter` | 0.1.4 | 无外部传递依赖（仅 core） |
-| 本模块 | `Atman-Angle/moonwasm-fuelguard` | 0.1.0 | 原型版本，v3 发布需升 minor |
+| 本模块 | `Atman-Angle/moonwasm-fuelguard` | 0.2.2 | FuelGuard v4 候选版本 |
 
 锁定缺口（必须公开，不得当作已锁定）：
 

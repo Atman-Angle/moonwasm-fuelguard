@@ -23,12 +23,10 @@ FIXTURES = {
     ),
 }
 VERSIONS = {"wasmoon": "0.18.0", "wasmtime": "50.0.0", "wasm-tools": "1.263.0"}
-BASELINE_HASHES = {
-    "hello": "bce5d762eee3e537918833217de9a7ac0acec198dcdf71ea02c2573f1a0f3f96",
-    "json_parse": "8ab4c1b5678dda4683e5c5dde20d63ab6340d059ef817eb1448adc2528c90501",
-    "lisp_eval": "800c887ccb19dd15327272a2c87d8b593ef705e9f01bc175c1d479be3ef738ac",
-    "sha256_hash": "2a372ffa4f0a267b0fec6447d3de654e423f07dd2e4ac89570afef797d915f3c",
-}
+_dataset = json.loads((ROOT / "bench/dataset.json").read_bytes())
+_tuning_hashes = {case["path"]: case["sha256"] for case in _dataset["entries"]
+                  if case["split"] == "tuning" and case["kind"] == "application"}
+BASELINE_HASHES = {name: _tuning_hashes[path] for name, (path, _) in FIXTURES.items()}
 
 
 def acceptance_directory():
@@ -77,7 +75,7 @@ def artifact(name, path):
 def encoded_inputs():
     for name, (path, _) in FIXTURES.items():
         if sha256(ROOT / path) != BASELINE_HASHES[name]:
-            raise RuntimeError(f"{name}: input hash differs from the S01 baseline")
+            raise RuntimeError(f"{name}: input hash differs from the frozen benchmark dataset")
 
     modules = {}
     for name in ("return", "trap", "start-trap"):

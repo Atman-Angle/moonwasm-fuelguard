@@ -59,24 +59,74 @@ test "join spans pack weighted barriers, cap runs and isolate grow" {
 }
 
 ///|
+test "fuel-v2 spans cross static and dynamic operations until control transfers" {
+  let input = Array::make(23, @lib.Instruction::nop())
+  input.append([
+    @lib.Instruction::memory_grow(@lib.MemIdx::new(0U)),
+    @lib.Instruction::drop(),
+    @lib.Instruction::return_(),
+    @lib.Instruction::nop(),
+  ])
+  let spans = plan_join_spans(@lib.Expr::new(input), 27, fuel_v2=true)
+  assert_eq(spans[0].unwrap().count, 26)
+  assert_eq(spans[0].unwrap().total, 33L)
+  assert_eq(spans[0].unwrap().weights, 0L)
+  assert_true(spans[23] is None)
+  assert_eq(spans[26].unwrap().count, 1)
+}
+
+///|
+test "fuel-v2 emits a single inline debit for a long span and site-only failure" {
+  let source = function_module([], [], Array::make(25, @lib.Instruction::nop()))
+  let fuel = FuelConfig::new(24L).unwrap()
+  let guards = GuardConfig::new().unwrap()
+  let stack = Some(StackConfig::new(5000L, 32L).unwrap())
+  let pipeline = Pipeline::builtin(
+    InstrumentConfig::new(fuel, guards, stack~, codegen=FuelV2),
+  )
+  let module_ = pipeline.run(source).unwrap().output()
+  let body = output_body(module_, 0)
+  assert_eq(body.length(), 8 + 25)
+  assert_eq(body[1], stack_amount(25L))
+  assert_true(
+    body[7]
+    is @lib.If(
+      _,
+      [],
+      Some([@lib.I32Const(@lib.I32(1)), @lib.Call(@lib.FuncIdx(1U))]),
+    ),
+  )
+  assert_eq(output_body(module_, 1).length(), 5)
+  let bytes = encode_wasm(module_).unwrap()
+  assert_true(verify_production_artifact(bytes) is Ok(_))
+  assert_true(
+    verify_builtin_artifact(bytes, ProductionV1, codegen=FuelV2) is Ok(_),
+  )
+  assert_true(
+    verify_builtin_artifact(bytes, ProductionV1, codegen=JoinSpanCompactV2)
+    is Err(_),
+  )
+}
+
+///|
 test "join-span model and old codegen markers cannot be interchanged" {
   let source = function_module([], [], [@lib.Instruction::nop()])
   let fuel = FuelConfig::new(MAX_FUEL).unwrap()
   let guards = GuardConfig::new().unwrap()
   let stack = Some(StackConfig::new(5000L, 32L).unwrap())
-  let join = Pipeline::builtin(
-    InstrumentConfig::new(fuel, guards, stack~, codegen=JoinSpan),
-  )
-  let baseline = Pipeline::builtin(
-    InstrumentConfig::new(fuel, guards, stack~, codegen=P2Prefix),
-  )
-  let joined = join.run(source).unwrap().output()
+  let join = InstrumentConfig::new(fuel, guards, stack~, codegen=JoinSpan)
+  let baseline = InstrumentConfig::new(fuel, guards, stack~, codegen=P2Prefix)
+  let joined = run_builtin(join, source, false, false, fn(_) { () })
+    .unwrap()
+    .output()
   assert_eq(output_locals(joined, 0).length(), 0)
   assert_eq(output_body(joined, 0).length(), 9)
   assert_true(output_body(joined, 0)[7] is @lib.If(_, _, None))
   assert_eq(defined_function_count(joined), 2)
   let join_bytes = encode_wasm(joined).unwrap()
-  let old_bytes = encode_wasm(baseline.run(source).unwrap().output()).unwrap()
+  let old_bytes = encode_wasm(
+    run_builtin(baseline, source, false, false, fn(_) { () }).unwrap().output(),
+  ).unwrap()
   assert_true(
     verify_builtin_artifact(join_bytes, ProductionV1, codegen=JoinSpan) is Ok(_),
   )

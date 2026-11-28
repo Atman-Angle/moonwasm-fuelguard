@@ -384,7 +384,8 @@ fn check_audit_body(
     for instruction in body {
       if fuel_v1_rule(instruction_key(instruction)) is None {
         raise StackError(
-          "unsupported instruction in stack audit: " + instruction.to_string(),
+          "unsupported instruction in stack audit: " +
+          Show::to_string(instruction),
         )
       }
       match instruction {

@@ -167,7 +167,7 @@ fn check_production_module(
     for item in types {
       match item {
         @lib.SingleRecType(
-          @lib.CompTypeSubType(meta, @lib.FuncCompType(params, results))
+          @lib.CompTypeSubType(meta, @lib.FuncCompType(params, results)),
         ) => {
           if meta.shared ||
             meta.describes is Some(_) ||

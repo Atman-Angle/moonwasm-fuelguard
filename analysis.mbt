@@ -425,6 +425,56 @@ priv enum Work {
 }
 
 ///|
+fn visit_instructions(
+  root : @lib.Expr,
+  visit : (@lib.Instruction) -> Unit,
+) -> Unit {
+  let pending : Array[Work] = [Work::Expr(root, 0)]
+  while pending.length() > 0 {
+    match pending.pop().unwrap() {
+      Work::Expr(expr, depth) => {
+        let @lib.Expr(values) = expr
+        pending.push(Work::Instructions(values, depth))
+      }
+      Work::Instructions(values, depth) => {
+        let mut i = values.length() - 1
+        while i >= 0 {
+          pending.push(Work::Instruction(values[i], depth))
+          i -= 1
+        }
+      }
+      Work::Instruction(instruction, depth) => {
+        visit(instruction)
+        match instruction {
+          @lib.Block(_, body) | @lib.Loop(_, body) =>
+            pending.push(Work::Expr(body, depth + 1))
+          @lib.If(_, then_body, else_body) => {
+            match else_body {
+              Some(body) => pending.push(Work::Instructions(body, depth + 1))
+              None => ()
+            }
+            pending.push(Work::Instructions(then_body, depth + 1))
+          }
+          @lib.Try(_, body, catches, _) => {
+            let mut i = catches.length() - 1
+            while i >= 0 {
+              match catches[i] {
+                @lib.LegacyCatch(_, body) | @lib.LegacyCatchAll(body) =>
+                  pending.push(Work::Expr(body, depth + 1))
+              }
+              i -= 1
+            }
+            pending.push(Work::Expr(body, depth + 1))
+          }
+          @lib.TryTable(_, _, body) => pending.push(Work::Expr(body, depth + 1))
+          _ => ()
+        }
+      }
+    }
+  }
+}
+
+///|
 fn collect(
   root : @lib.Expr,
   function_index : Int32,
@@ -435,6 +485,7 @@ fn collect(
   total : Ref[Int64],
   loops : Ref[Int32],
   max_depth : Ref[Int32],
+  retain_facts : Bool,
 ) -> Unit {
   let pending : Array[Work] = [Work::Expr(root, 0)]
   while pending.length() > 0 {
@@ -470,14 +521,16 @@ fn collect(
           Some(value) => boundary_name(value.boundary)
           None => "Unknown"
         }
-        facts.push({
-          ordinal: number,
-          depth,
-          key,
-          static_cost: cost,
-          dynamic,
-          boundary,
-        })
+        if retain_facts {
+          facts.push({
+            ordinal: number,
+            depth,
+            key,
+            static_cost: cost,
+            dynamic,
+            boundary,
+          })
+        }
         if cost > 0L {
           if sites is Some(output) {
             site_id.val += 1
@@ -533,14 +586,16 @@ pub fn analyze_semantic(
   wasm : @lib.Module,
   stage~ : (String) -> Unit = fn(_) { () },
 ) -> SemanticPlan {
-  analyze_semantic_impl(wasm, true, stage)
+  analyze_semantic_impl(wasm, true, true, stage)
 }
 
 ///|
 fn analyze_semantic_impl(
   wasm : @lib.Module,
   materialize_sites : Bool,
+  retain_facts : Bool,
   stage : (String) -> Unit,
+  production_sites~ : StackSites? = None,
 ) -> SemanticPlan {
   stage("module_index")
   let imported = imported_functions(wasm)
@@ -630,6 +685,11 @@ fn analyze_semantic_impl(
   let sites : Array[MeterSite] = []
   let site_output = if materialize_sites { Some(sites) } else { None }
   let next_site = Ref(0)
+  if production_sites is Some(plan) {
+    for i in 0..<imported {
+      append_entry_site(sites, i, plan.entries[i])
+    }
+  }
   match wasm.code_sec {
     Some(@lib.CodeSec(functions)) =>
       for i, function in functions {
@@ -641,9 +701,13 @@ fn analyze_semantic_impl(
         let max_depth = Ref(0)
         let local_facts : Array[InstructionFact] = []
         let function_index = imported + i
+        if production_sites is Some(plan) {
+          append_entry_site(sites, function_index, plan.entries[function_index])
+          next_site.val = plan.starts[function_index]
+        }
         collect(
           body, function_index, ordinal, local_facts, site_output, next_site, total,
-          loops, max_depth,
+          loops, max_depth, retain_facts,
         )
         let type_index = function_types[function_index]
         let parameter_count = if type_index >= 0 && type_index < params.length() {
@@ -665,7 +729,54 @@ fn analyze_semantic_impl(
       }
     None => ()
   }
-  { version: fuel_v1_version, module_index: index, functions: facts, sites, }
+  let version = if production_sites is Some(_) {
+    FuelV2.fuel_model()
+  } else {
+    fuel_v1_version
+  }
+  { version, module_index: index, functions: facts, sites, }
+}
+
+///|
+fn append_entry_site(
+  sites : Array[MeterSite],
+  function_index : Int32,
+  site : Int32,
+) -> Unit {
+  if site > 0 {
+    sites.push({
+      id: site,
+      function_index,
+      first_ordinal: -1,
+      last_ordinal: -1,
+      static_cost: 0L,
+      dynamic_rule: None,
+    })
+  }
+}
+
+///|
+fn production_semantic_plan(
+  source : @lib.Module,
+  sites : StackSites,
+) -> Result[SemanticPlan, InstrumentError] {
+  let semantic = analyze_semantic_impl(
+    source,
+    true,
+    true,
+    fn(_) { () },
+    production_sites=Some(sites),
+  )
+  let targets = audit_table_targets(source) catch {
+    StackError(reason) => return Err(StackAnalysisFailed(reason))
+  }
+  Ok({
+    ..semantic,
+    module_index: {
+      ..semantic.module_index,
+      element_function_indices: targets,
+    },
+  })
 }
 
 ///|

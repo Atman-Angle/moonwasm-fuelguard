@@ -1,5 +1,8 @@
 # FuelGuard 静态 manifest v1
 
+此页记录历史 v1 交付格式。从 S34 起新交付采用
+[manifest v2](manifest-v2.md)，下文的生成命令和选项对应旧版工具。
+
 `instrument <in.wasm> -o <out.wasm> --fuel <N> --max-stack-units <N> --max-call-depth <N> --report <manifest.json>`
 为默认 `production-v1` 配置生成 Wasm 和 UTF-8 JSON。省略 `--report` 时只生成 Wasm。
 输入包含 memory 或 table 时，分别要求 `--max-memory-pages` 或 `--max-table-elements`。

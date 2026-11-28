@@ -1,5 +1,18 @@
 ///|
-pub let stack_model_version : String = "stack-v1"
+pub let stack_model_version : String = "stack-v2"
+
+///|
+fn check_shared_cost(
+  index : Int32,
+  cost : Int64,
+) -> Int64 raise StackAuditError {
+  if cost <= 0L || cost > MAX_PACKED_STACK_COUNTER {
+    raise StackError(
+      "function \{index}: shared C=\{cost} must fit in 1..=\{MAX_PACKED_STACK_COUNTER} (31 bits)",
+    )
+  }
+  cost
+}
 
 ///|
 pub(all) struct StackLayout {
@@ -14,9 +27,11 @@ pub(all) struct StackLayout {
 }
 
 ///|
-/// The caps describe template shapes independently of generated code. An
-/// ordinary frame permits up to eight scratch units and sixteen transient
-/// operand units. A Growth and a charge frame may be live together.
+const STACK_HELPER_FRAME_CAP : Int64 = 32L
+
+///|
+/// Preserve the shared Growth + charge allowance, including for Fuel v2
+/// where the site-only failure frame and Growth are separate paths.
 fn shared_auxiliary_caps(source : Array[ScannedFrame]) -> (Int64, Int64) {
   let mut signature = 0L
   for fact in source {
@@ -25,7 +40,7 @@ fn shared_auxiliary_caps(source : Array[ScannedFrame]) -> (Int64, Int64) {
       signature = slots
     }
   }
-  let helper_pair = 32L + 32L
+  let helper_pair = 2L * STACK_HELPER_FRAME_CAP
   let wrapper = 32L + 2L * signature
   (helper_pair, helper_pair + wrapper)
 }
@@ -41,7 +56,13 @@ fn source_stack_costs(
 ) -> Array[Int64] raise StackAuditError {
   let frames = scan_module_frames(source)
   let (_, entry_bound) = shared_auxiliary_caps(frames)
-  frames.map(fn(frame) { shared_source_cost(frame.cost, entry_bound) })
+  let costs = Array(capacity=frames.length())
+  for index, frame in frames {
+    costs.push(
+      check_shared_cost(index, shared_source_cost(frame.cost, entry_bound)),
+    )
+  }
+  costs
 }
 
 ///|
@@ -134,10 +155,13 @@ fn account_layout(
       None
     }
     let entry_wrapper = entry_indices.contains(index)
-    let shared = match source_frame {
-      Some(frame) => shared_source_cost(frame, entry_bound)
-      None => if entry_wrapper { entry_bound } else { helper_bound }
-    }
+    let shared = check_shared_cost(
+      index,
+      match source_frame {
+        Some(frame) => shared_source_cost(frame, entry_bound)
+        None => if entry_wrapper { entry_bound } else { helper_bound }
+      },
+    )
     if actual > shared {
       raise StackError(
         "function \{index}: A=\{actual} exceeds shared C=\{shared}",

@@ -27,6 +27,38 @@ test "analysis is deterministic and preserves dense function indexes" {
 }
 
 ///|
+test "production analysis can omit retained instruction facts" {
+  let source = function_module([], [], [
+    @lib.Instruction::i32_const(@lib.I32::new(1)),
+    @lib.Instruction::if_(
+      @lib.BlockType::void_(),
+      [@lib.Instruction::i32_const(@lib.I32::new(2)), @lib.Instruction::drop()],
+      Some([@lib.Instruction::nop()]),
+    ),
+    @lib.Instruction::loop_(
+      @lib.BlockType::void_(),
+      @lib.Expr::new([@lib.Instruction::nop()]),
+    ),
+  ])
+  let full = analyze_semantic(source)
+  let lean = analyze_semantic_impl(source, false, false, fn(_) { () })
+  let @lib.CodeSec(functions) = source.code_sec.unwrap()
+  let @lib.Func(_, body) = functions[0]
+  let visited : Array[String] = []
+  visit_instructions(body, fn(instruction) {
+    visited.push(instruction_key(instruction))
+  })
+  assert_eq(visited, full.functions[0].instructions.map(fn(item) { item.key }))
+  assert_eq(
+    lean.functions[0].instruction_count,
+    full.functions[0].instruction_count,
+  )
+  assert_eq(lean.functions[0].static_cost, full.functions[0].static_cost)
+  assert_eq(lean.functions[0].loop_count, full.functions[0].loop_count)
+  assert_eq(lean.functions[0].instructions.length(), 0)
+}
+
+///|
 test "instrument plan freezes structure without changing old indexes" {
   let semantic = analyze_semantic(analysis_fixture())
   let plan = plan_instrumentation(semantic)

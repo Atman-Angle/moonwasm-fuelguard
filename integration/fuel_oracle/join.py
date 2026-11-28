@@ -1,4 +1,4 @@
-"""fuel-v1.2 oracle for structured source traces.
+"""Fuel v2 oracle for structured source traces.
 
 Source fixtures supply branch choices and observable effects. The oracle
 derives source sites, builds the control-flow graph and computes prepayment
@@ -7,7 +7,6 @@ without reading MoonBit rules, profile words, Wasm output or its manifest.
 
 from collections import defaultdict
 from dataclasses import dataclass
-from itertools import accumulate
 
 from integration.fuel_oracle.oracle import MAX
 
@@ -31,7 +30,7 @@ DYNAMIC = {
     "memory.grow": (8, 64, 2),
     "table.grow": (8, 4, 3),
 }
-END_SPAN = {"if", "loop", "br", "br_if", "br_table", "return", "unreachable"} | DYNAMIC.keys()
+END_SPAN = {"if", "loop", "br", "br_if", "br_table", "return", "unreachable"}
 
 
 @dataclass(frozen=True)
@@ -111,8 +110,8 @@ def spans(body, first=1):
     result = []
     for site, node in source.items():
         previous = site - 1
-        if (not result or site in target_sites or node.key in DYNAMIC or
-                source[previous].key in END_SPAN or len(result[-1]) == 19 or
+        if (not result or site in target_sites or
+                source[previous].key in END_SPAN or
                 {target for target, _ in edges[previous]} != {site}):
             result.append([])
         result[-1].append((site, node))
@@ -133,7 +132,7 @@ class Effect:
 
 @dataclass(frozen=True)
 class Result:
-    remaining: int
+    remaining: int | None
     failure: int | str | None = None
     site: int | None = None
     output: str = ""
@@ -157,12 +156,11 @@ def execute(budget, starts, path, effects):
     for site in path:
         if not pending:
             span = starts[site]
-            prefix = list(accumulate(node.weight for _, node in span))
-            affordable = [cost for cost in prefix if cost <= budget]
-            if len(affordable) < len(prefix):
-                paid = affordable[-1] if affordable else 0
-                return Result(budget - paid, 1, span[len(affordable)][0], output)
-            budget -= prefix[-1]
+            charge = sum(node.weight for _, node in span)
+            if charge > budget:
+                # The trap ABI exposes the site, not the cached failed debit.
+                return Result(None, 1, span[0][0], output)
+            budget -= charge
             pending = list(reversed(span))
         expected, node = pending.pop()
         if site != expected:

@@ -23,8 +23,9 @@ FD_WRITE = "wasi_snapshot_preview1.fd_write"
 WASI_FLAGS = ("--wasi", "--wasi-stdout", "--allow-import", FD_WRITE)
 STAGES = ["FuelPass", "GrowthPass", "StackPass"]
 SOURCE = Path(__file__).resolve().parent
-CODEGEN = "p0"
+CODEGEN = "fuel-v2"
 LAYOUTS = {
+    "fuel-v2": "fuel-v2-inline-v1",
     "p0": "inline-per-instruction-v1", "p1": "p1-helper-v1",
     "p2": "p2-hybrid-loop-inline-sites21-v1",
     "join-span": "join-span-debit-first-v1",
@@ -59,8 +60,10 @@ def instrument(name, source, *, fuel=MAX, units=100000, depth=64,
             "--max-memory-pages", memory, "--max-table-elements", table]
     for name_ in allowed:
         args.extend(["--allow-import", name_])
-    args.extend(["--codegen", CODEGEN])
-    runtime.run(f"instrument-{name}", cli(*args, *extra), lambda rc, out, err:
+    if "--codegen" not in extra:
+        args.extend(["--codegen", CODEGEN])
+    runtime.artifact(f"{name}-input", source)
+    summary = runtime.run(f"instrument-{name}", cli(*args, *extra), lambda rc, out, err:
                 rc == (2 if error else 0) and (error is None or error in out + err), timeout=120)
     assert runtime.sha256(source) == initial_hash
     if error:
@@ -69,7 +72,9 @@ def instrument(name, source, *, fuel=MAX, units=100000, depth=64,
     runtime.artifact(name, output)
     runtime.artifact(f"{name}-manifest", report)
     manifest = json.loads(report.read_bytes())
-    assert manifest["passes"] == STAGES and manifest["input_sha256"] == initial_hash
+    assert f"passes: {', '.join(STAGES)}" in summary
+    assert manifest["schema"] == "fuelguard-manifest-v2"
+    assert manifest["input_sha256"] == initial_hash
     assert manifest["output_sha256"] == runtime.sha256(output)
     assert manifest["instrumentation"]["codegen"] == LAYOUTS[CODEGEN]
     runtime.run(f"verify-{name}", cli("verify", output, "--report", report), runtime.ok)
@@ -87,6 +92,8 @@ def strict_cases(modules):
     for case in STRICT:
         if case.fixture not in products:
             products[case.fixture], _ = instrument(f"strict-{case.fixture}", modules[case.fixture])
+        runtime.artifact(f"{case.name}-original", modules[case.fixture])
+        runtime.artifact(f"{case.name}-product", products[case.fixture])
         stack.run(f"{case.name}-original", modules[case.fixture], *case.checks)
         stack.run(f"{case.name}-product", products[case.fixture], *case.checks)
     print(f"Strict cases passed: {len(STRICT)}, including {len(CONTROL)} control/stack cases")
@@ -115,7 +122,7 @@ def build_runner():
         shutil.copy2(binaries[0], runner)
     runtime.artifact("product-runner", runner)
     runtime.run("runner-version", [runner, "--version"], lambda rc, out, _:
-                rc == 0 and out == "FuelGuard run 0.1.0 (wasmoon 0.18.0)")
+                rc == 0 and out == "FuelGuard run 0.2.2 (wasmoon 0.18.0)")
     return runner
 
 
@@ -128,6 +135,21 @@ def workloads(runner):
                                 table=64, allowed=(FD_WRITE,))
         run_wasi(case, source, product, expected)
         if name == "lisp_eval":
+            # Change the workload input, keeping the published Wasm sections intact.
+            data = source.read_bytes()
+            original_count = "(count 400)".encode("utf-16le")
+            assert data.count(original_count) == 1
+            bounded_source = runtime.OUT / "F2-product-runner-input.wasm"
+            bounded_source.write_bytes(data.replace(original_count, "(count 020)".encode("utf-16le")))
+            runtime.artifact("F2-product-runner-input", bounded_source)
+            runtime.run("validate-F2-runner-original",
+                        ["wasm-tools", "validate", "--features=-simd", bounded_source], runtime.ok)
+            bounded_product, _ = instrument("F2-product-runner", bounded_source,
+                                            units=100000, depth=128, memory=64, table=64,
+                                            allowed=(FD_WRITE,))
+            run_wasi("F2-bounded", bounded_source, bounded_product, expected)
+            runtime.run("F2-bounded-product-runner", [runner, bounded_product, *WASI_FLAGS],
+                        lambda rc, out, err: rc == 0 and out == expected and not err)
             bounded, _ = instrument("F2-product-runner-depth-cap", source, units=100000,
                                     depth=128, memory=64, table=64, allowed=(FD_WRITE,))
             workload_depth_limit(runner, bounded)
@@ -237,7 +259,7 @@ def reproducibility(source):
     assert len({runtime.sha256(path) for path in outputs}) == 1
     assert manifests[0] == manifests[1] == manifests[2]
     assert len({runtime.sha256(path.with_suffix(".json")) for path in outputs}) == 1
-    model = "fuel-v1.2" if CODEGEN in JOIN_LAYOUTS else "fuel-v1"
+    model = CODEGEN if CODEGEN == "fuel-v2" else ("fuel-v1.2" if CODEGEN in JOIN_LAYOUTS else "fuel-v1")
     assert manifests[0]["instrumentation"]["fuel_model"] == model
     instrument("repro-unknown-model", source, extra=("--cost-model", "fuel-v99"),
                error="unknown --cost-model")
@@ -304,10 +326,19 @@ def boundaries():
     stack.run("cost-three-original", source, answer)
     for label, fuel in (("below", 2), ("exact", 3), ("above", 4), ("i64-max", MAX)):
         product, _ = instrument(f"cost-three-{label}", source, fuel=fuel)
-        check = stack.trap_check(stack.invoke("answer"), 1, 4) if fuel == 2 else answer
+        check = stack.trap_check(stack.invoke("answer"), 1, 2 if CODEGEN == "fuel-v2" else 4) if fuel == 2 else answer
         stack.run(f"cost-three-{label}", product, check)
     for label, fuel in (("zero", 0), ("i64-overflow", MAX + 1)):
         instrument(f"cost-{label}", source, fuel=fuel, error="--fuel")
+
+    if CODEGEN == "fuel-v2":
+        for name, limits in (("stack-units", {"units": 1 << 31}),
+                             ("call-depth", {"depth": 1 << 31})):
+            instrument(f"over-31-bit-{name}", source, **limits, error="1..=2147483647")
+        instrument("unknown-cost-model", source, extra=("--cost-model", "fuel-v99"),
+                   error="unknown --cost-model")
+        instrument("unknown-codegen", source, extra=("--codegen", "fuel-v99"),
+                   error="unknown --codegen")
 
     for name, data, error in (
         ("truncated-section", HEADER + b"\x01\x02\x01", "truncated"),
@@ -420,7 +451,8 @@ def demo():
 
     moderate, _ = instrument("demo-moderate-fuel", module, fuel=450, depth=64)
     repeat("demo-short-same-iterations", moderate, short)
-    repeat("demo-long-same-iterations", moderate, stack.trap_check(stack.invoke("long_loop", 20), 1, 52))
+    long_site = 33 if CODEGEN == "fuel-v2" else 52
+    repeat("demo-long-same-iterations", moderate, stack.trap_check(stack.invoke("long_loop", 20), 1, long_site))
     high, _ = instrument("demo-higher-fuel", module, fuel=1000, depth=64)
     repeat("demo-long-with-higher-budget", high, long)
     for fuel in (15, 450, 1000):
@@ -449,11 +481,13 @@ def demo():
     layout = (runtime.OUT / "instrument-wide-shallow-room.stdout").read_text()
     rows = re.findall(r"stack function=(\d+).*? C=(\d+)", layout)
     expected_rows = [("0", "132"), ("1", "646")]
-    if CODEGEN in ("p1", "p2", *JOIN_LAYOUTS):
+    if CODEGEN in ("fuel-v2", "p1", "p2", *JOIN_LAYOUTS):
         expected_rows.append(("2", "64"))
     if CODEGEN in ("join-span-compact", "join-span-compact-v2"):
         expected_rows.append(("3", "64"))
     expected_rows.append((str(len(expected_rows)), "98"))
+    if CODEGEN == "fuel-v2":
+        expected_rows.append((str(len(expected_rows)), "64"))
     assert rows == expected_rows, rows
     stack.run("wide-shallow-room", accepted, i32("wide", 42))
     rejected, _ = instrument("wide-shallow-limit", frame, units=646, depth=2)
@@ -466,7 +500,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--group", choices=("strict", "workloads", "boundaries", "demo"))
     global CODEGEN
-    parser.add_argument("--codegen", choices=LAYOUTS, default="p0")
+    parser.add_argument("--codegen", choices=LAYOUTS, default="fuel-v2")
     options = parser.parse_args()
     group, CODEGEN = options.group, options.codegen
     if platform.system() != "Linux" or platform.machine() != "x86_64":

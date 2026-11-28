@@ -5,3 +5,5 @@ target
 .mooncakes/
 .moonagent/
 __pycache__/
+/64
+/trace.json

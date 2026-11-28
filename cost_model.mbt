@@ -20,6 +20,9 @@ pub let fuel_v1_version : String = "fuel-v1"
 pub const JOIN_FUEL_VERSION = "fuel-v1.2"
 
 ///|
+pub const FUEL_V2_VERSION = "fuel-v2"
+
+///|
 priv enum JoinBoundary {
   Sequence
   Transfer
@@ -29,8 +32,12 @@ priv enum JoinBoundary {
 ///|
 // Block exits, loop heads and if arms are resolved in the structured planner.
 // A fuel-v1 Barrier alone no longer ends a span.
-fn fuel_v1_2_boundary(opcode : String, rule : FuelV1Rule) -> JoinBoundary {
-  if rule.per_unit > 0L {
+fn join_boundary(
+  opcode : String,
+  rule : FuelV1Rule,
+  fuel_v2 : Bool,
+) -> JoinBoundary {
+  if !fuel_v2 && rule.per_unit > 0L {
     return Dynamic
   }
   match opcode {

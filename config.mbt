@@ -35,6 +35,7 @@ pub fn GuardConfig::new(
   max_memory_pages~ : Int32? = None,
   max_table_elements~ : Int32? = None,
   allowed_imports~ : Array[String] = [],
+  allowed_import_pairs~ : Array[(String, String)] = [],
 ) -> Result[Self, InstrumentError] {
   match max_memory_pages {
     Some(limit) =>
@@ -50,7 +51,7 @@ pub fn GuardConfig::new(
       }
     None => ()
   }
-  let imports = []
+  let imports = allowed_import_pairs.copy()
   for raw in allowed_imports {
     let parts = raw.split(".").collect()
     if parts.length() != 2 || parts[0].length() == 0 || parts[1].length() == 0 {
@@ -81,6 +82,13 @@ pub fn GuardConfig::allowed_imports(self : Self) -> Array[String] {
 }
 
 ///|
+pub fn GuardConfig::allowed_import_pairs(
+  self : Self,
+) -> Array[(String, String)] {
+  self.imports.copy()
+}
+
+///|
 pub struct InstrumentConfig {
   fuel : FuelConfig
   guard_config : GuardConfig
@@ -95,8 +103,15 @@ pub fn InstrumentConfig::new(
   guard_config : GuardConfig,
   profile~ : InputProfile = ProductionV1,
   stack~ : StackConfig? = None,
-  codegen~ : CodegenLayout = P0,
+  codegen? : CodegenLayout,
 ) -> Self {
+  let codegen = codegen.unwrap_or(
+    if profile is ProductionV1 {
+      FuelV2
+    } else {
+      P0
+    },
+  )
   { fuel, guard_config, profile, stack, codegen, }
 }
 
@@ -132,6 +147,7 @@ pub(all) enum CodegenLayout {
   JoinSpanCached
   JoinSpanCompact
   JoinSpanCompactV2
+  FuelV2
 }
 
 ///|
@@ -145,12 +161,15 @@ pub fn CodegenLayout::version(self : Self) -> String {
     JoinSpanCached => CACHED_JOIN_CODEGEN_VERSION
     JoinSpanCompact => COMPACT_JOIN_CODEGEN_VERSION
     JoinSpanCompactV2 => COMPACT_JOIN_V2_CODEGEN_VERSION
+    FuelV2 => FUEL_V2_CODEGEN_VERSION
   }
 }
 
 ///|
 pub fn CodegenLayout::fuel_model(self : Self) -> String {
-  if self.uses_join_spans() {
+  if self is FuelV2 {
+    FUEL_V2_VERSION
+  } else if self.uses_join_spans() {
     JOIN_FUEL_VERSION
   } else {
     fuel_v1_version
@@ -159,12 +178,12 @@ pub fn CodegenLayout::fuel_model(self : Self) -> String {
 
 ///|
 fn CodegenLayout::uses_join_spans(self : Self) -> Bool {
-  self is (JoinSpan | JoinSpanCached) || self.uses_compact_join()
+  self is (JoinSpan | JoinSpanCached | FuelV2) || self.uses_compact_join()
 }
 
 ///|
-fn CodegenLayout::uses_packed_stack(self : Self) -> Bool {
-  self is JoinSpanCached || self.uses_compact_join()
+fn CodegenLayout::uses_fuel_cache(self : Self) -> Bool {
+  self is (JoinSpanCached | FuelV2) || self.uses_compact_join()
 }
 
 ///|
@@ -184,11 +203,17 @@ pub struct StackConfig {
 }
 
 ///|
+const MAX_PACKED_STACK_COUNTER : Int64 = 0x7fff_ffffL
+
+///|
 pub fn StackConfig::new(
   max_units : Int64,
   max_depth : Int64,
 ) -> Result[StackConfig, InstrumentError] {
-  if max_units <= 0L || max_depth <= 0L {
+  if max_units <= 0L ||
+    max_units > MAX_PACKED_STACK_COUNTER ||
+    max_depth <= 0L ||
+    max_depth > MAX_PACKED_STACK_COUNTER {
     Err(InvalidStackLimits(max_units, max_depth))
   } else {
     Ok({ max_units, max_depth, })

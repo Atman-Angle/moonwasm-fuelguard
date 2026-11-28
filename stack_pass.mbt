@@ -2,6 +2,7 @@
 priv struct StackSites {
   entries : Array[Int32]
   starts : Array[Int32]
+  ends : Array[Int32]
   calls : Array[Array[(@lib.Instruction, Int32)]]
   count : Int32
 }
@@ -54,6 +55,7 @@ fn plan_stack_sites(source : @lib.Module) -> StackSites {
   let count = imported + code.length()
   let entries = Array::make(count, 0)
   let starts = Array::make(count, 0)
+  let ends = Array::make(count, 0)
   let calls = Array::makei(count, fn(_) { [] })
   if source.export_sec is Some(@lib.ExportSec(exports)) {
     for @lib.Export(_, reference) in exports {
@@ -76,8 +78,9 @@ fn plan_stack_sites(source : @lib.Module) -> StackSites {
       let @lib.Func(_, @lib.Expr(body)) = code[i - imported]
       stack_source_calls(body, site, calls[i])
     }
+    ends[i] = site.val
   }
-  { entries, starts, calls, count: site.val, }
+  { entries, starts, ends, calls, count: site.val, }
 }
 
 ///|
@@ -86,11 +89,7 @@ priv struct StackGlobals {
   depth : @lib.GlobalIdx
   code : @lib.GlobalIdx
   site : @lib.GlobalIdx
-  packed : Bool
 }
-
-///|
-const MAX_PACKED_STACK_COUNTER : Int64 = 0x7fff_ffffL
 
 ///|
 const PACKED_STACK_SIGNS : Int64 = -9223372034707292160L
@@ -160,48 +159,6 @@ fn StackGlobals::reserve(
   leaf~ : Bool = false,
   checked~ : Bool = false,
 ) -> Unit {
-  if self.packed {
-    self.reserve_packed(out, cost, site, leaf, checked)
-    return
-  }
-  // Both tests precede either update. Operands remain live below this balanced sequence.
-  out.append([
-    @lib.Instruction::global_get(self.units),
-    stack_amount(cost),
-    @lib.Instruction::i64_lt_s(),
-    @lib.Instruction::if_(
-      @lib.BlockType::void_(),
-      charge_trap(self.code, self.site, TrapCode::Stack, site),
-      None,
-    ),
-    @lib.Instruction::global_get(self.depth),
-    stack_amount(1L),
-    @lib.Instruction::i64_lt_s(),
-    @lib.Instruction::if_(
-      @lib.BlockType::void_(),
-      charge_trap(self.code, self.site, TrapCode::Depth, site),
-      None,
-    ),
-    @lib.Instruction::global_get(self.units),
-    stack_amount(cost),
-    @lib.Instruction::i64_sub(),
-    @lib.Instruction::global_set(self.units),
-    @lib.Instruction::global_get(self.depth),
-    stack_amount(1L),
-    @lib.Instruction::i64_sub(),
-    @lib.Instruction::global_set(self.depth),
-  ])
-}
-
-///|
-fn StackGlobals::reserve_packed(
-  self : Self,
-  out : Array[@lib.Instruction],
-  cost : Int64,
-  site : @lib.Instruction,
-  leaf : Bool,
-  checked : Bool,
-) -> Unit {
   // The two nonnegative lanes are at most i32::MAX before subtraction.
   // A borrow out of the low lane already means Stack failure, regardless of
   // the resulting high lane. Without that borrow, the high lane checks Depth.
@@ -255,38 +212,52 @@ fn StackGlobals::release(
   cost : Int64,
   leaf~ : Bool = false,
 ) -> Unit {
-  if self.packed {
-    if !leaf {
-      out.append([
-        @lib.Instruction::global_get(self.units),
-        stack_amount(PACKED_STACK_DEPTH_STEP + cost),
-        @lib.Instruction::i64_add(),
-        @lib.Instruction::global_set(self.units),
-      ])
-    }
-    return
+  if !leaf {
+    out.append([
+      @lib.Instruction::global_get(self.units),
+      stack_amount(PACKED_STACK_DEPTH_STEP + cost),
+      @lib.Instruction::i64_add(),
+      @lib.Instruction::global_set(self.units),
+    ])
   }
-  // A normal return reaches this point with every result still on the stack.
-  out.append([
-    @lib.Instruction::global_get(self.depth),
-    stack_amount(1L),
-    @lib.Instruction::i64_add(),
-    @lib.Instruction::global_set(self.depth),
-    @lib.Instruction::global_get(self.units),
-    stack_amount(cost),
-    @lib.Instruction::i64_add(),
-    @lib.Instruction::global_set(self.units),
-  ])
 }
 
 ///|
 priv struct StackRewrite {
   original_count : Int32
+  imported_count : Int32
   costs : Array[Int64]
   leaves : Array[Bool]
   globals : StackGlobals
   reuse_checked_bound : Bool
   indirect_types : Map[@lib.TypeIdx, @lib.TypeIdx]
+}
+
+///|
+fn stack_indirect_call(
+  site : Int32,
+  temp : @lib.LocalIdx,
+  ty : @lib.TypeIdx,
+  table : @lib.TableIdx,
+) -> Array[@lib.Instruction] {
+  // [args..., slot] -> [args..., site, slot]. Wasm still resolves the target.
+  [
+    @lib.Instruction::local_set(temp),
+    stack_const(site),
+    @lib.Instruction::local_get(temp),
+    @lib.Instruction::call_indirect(ty, table),
+  ]
+}
+
+///|
+fn contains_branch_instruction(instructions : Array[@lib.Instruction]) -> Bool {
+  let found = Ref(false)
+  visit_instructions(@lib.Expr::new(instructions), fn(instruction) {
+    if instruction is (@lib.Br(_) | @lib.BrIf(_) | @lib.BrTable(_, _)) {
+      found.val = true
+    }
+  })
+  found.val
 }
 
 ///|
@@ -297,69 +268,111 @@ fn StackRewrite::body(
   cursor : Ref[Int32],
   temp : @lib.LocalIdx?,
   inherited_bound : Int64,
-) -> Array[@lib.Instruction] raise StackAuditError {
+  reachable_at_entry : Bool,
+) -> (Array[@lib.Instruction], Int64, Bool) raise StackAuditError {
   let mut checked_bound = inherited_bound
+  let mut reachable = reachable_at_entry
   let out = Array(capacity=body.length())
   for instruction in body {
     match instruction {
       @lib.Call(target) if func_number(target) < self.original_count => {
         let site = verify_stack_call(instruction, calls, cursor)
-        let index = func_number(target)
-        let cost = self.costs[index]
-        // A closed leaf cannot observe its private reservation or re-enter.
-        // The caller still checks C and depth before entering its native frame.
-        let leaf = self.leaves[index]
-        // A dominating successful check proves this frame and one more
-        // depth unit fit. A normal return restores the caller's counters.
-        let checked = self.reuse_checked_bound && cost <= checked_bound
-        self.globals.reserve(out, cost, stack_const(site), leaf~, checked~)
-        if self.reuse_checked_bound && !checked {
-          checked_bound = cost
+        if reachable {
+          let index = func_number(target)
+          let cost = self.costs[index]
+          // A closed leaf cannot observe its private reservation or re-enter.
+          // The caller still checks C and depth before entering its native frame.
+          let leaf = self.leaves[index]
+          // A dominating successful check proves this frame and one more
+          // depth unit fit. A normal return restores the caller's counters.
+          let checked = self.reuse_checked_bound &&
+            index >= self.imported_count &&
+            cost <= checked_bound
+          self.globals.reserve(out, cost, stack_const(site), leaf~, checked~)
+          if self.reuse_checked_bound && cost > checked_bound {
+            checked_bound = cost
+          }
+          out.push(instruction)
+          self.globals.release(out, cost, leaf~)
+        } else {
+          out.push(instruction)
         }
-        out.push(instruction)
-        self.globals.release(out, cost, leaf~)
       }
       @lib.CallIndirect(type_index, table) => {
         let site = verify_stack_call(instruction, calls, cursor)
-        guard self.indirect_types.get(type_index) is Some(wrapped) else {
-          raise StackError("missing indirect wrapper signature")
+        if reachable {
+          guard self.indirect_types.get(type_index) is Some(wrapped) else {
+            raise StackError("missing indirect wrapper signature")
+          }
+          guard temp is Some(temp) else {
+            raise StackError("indirect call scratch local is missing")
+          }
+          out.append(stack_indirect_call(site, temp, wrapped, table))
+        } else {
+          out.push(instruction)
         }
-        guard temp is Some(temp) else {
-          raise StackError("indirect call scratch local is missing")
-        }
-        // [args..., slot] -> [args..., site, slot]. Wasm still resolves the target.
-        out.push(@lib.Instruction::local_set(temp))
-        out.push(stack_const(site))
-        out.push(@lib.Instruction::local_get(temp))
-        out.push(@lib.Instruction::call_indirect(wrapped, table))
       }
       @lib.Block(ty, @lib.Expr(child)) =>
         out.push(
           @lib.Instruction::block(
             ty,
-            @lib.Expr::new(self.body(child, calls, cursor, temp, checked_bound)),
+            @lib.Expr::new(
+              self.body(child, calls, cursor, temp, checked_bound, reachable).0,
+            ),
           ),
         )
       @lib.Loop(ty, @lib.Expr(child)) =>
         out.push(
           @lib.Instruction::loop_(
             ty,
-            @lib.Expr::new(self.body(child, calls, cursor, temp, checked_bound)),
+            @lib.Expr::new(
+              self.body(child, calls, cursor, temp, checked_bound, reachable).0,
+            ),
           ),
         )
       @lib.If(ty, yes, no) => {
-        let then_body = self.body(yes, calls, cursor, temp, checked_bound)
-        let else_body = match no {
-          Some(other) =>
-            Some(self.body(other, calls, cursor, temp, checked_bound))
-          None => None
+        let (then_body, then_bound, then_falls) = self.body(
+          yes, calls, cursor, temp, checked_bound, reachable,
+        )
+        let (else_body, else_bound, else_falls) = match no {
+          Some(other) => {
+            let (body, bound, falls) = self.body(
+              other, calls, cursor, temp, checked_bound, reachable,
+            )
+            (Some(body), bound, falls)
+          }
+          None => (None, checked_bound, reachable)
         }
         out.push(@lib.Instruction::if_(ty, then_body, else_body))
+        let has_branch = contains_branch_instruction(yes) ||
+          (match no {
+            Some(body) => contains_branch_instruction(body)
+            None => false
+          })
+        if reachable && !has_branch {
+          match (then_falls, else_falls) {
+            (true, true) =>
+              checked_bound = if then_bound < else_bound {
+                then_bound
+              } else {
+                else_bound
+              }
+            (true, false) => checked_bound = then_bound
+            (false, true) => checked_bound = else_bound
+            (false, false) => reachable = false
+          }
+        } else if reachable {
+          checked_bound = inherited_bound
+        }
+      }
+      @lib.Br(_) | @lib.BrTable(_, _) | @lib.Return | @lib.Unreachable => {
+        out.push(instruction)
+        reachable = false
       }
       _ => out.push(instruction)
     }
   }
-  out
+  (out, checked_bound, reachable)
 }
 
 ///|
@@ -392,7 +405,7 @@ fn StackRewrite::wrapper(
       )
   }
   let body = []
-  if self.globals.packed && entry_site is Some(_) {
+  if entry_site is Some(_) {
     self.globals.prepare_packed(body)
   }
   let cost = self.costs[target]
@@ -447,6 +460,8 @@ priv struct StackWrapper {
 priv struct StackPlan {
   sites : StackSites
   costs : Array[Int64]
+  max_units : Int64
+  max_depth : Int64
   first_type : Int32
   first_function : Int32
   types : Array[@lib.RecType]
@@ -463,9 +478,10 @@ fn plan_stack(
   sites : StackSites,
   growth : GrowthPlan,
   fuel_plan : Array[FuelFunctionPlan],
+  config : StackConfig,
   fuel_helpers~ : Int32 = 0,
 ) -> Result[StackPlan, InstrumentError] {
-  plan_stack_checked(original, sites, growth, fuel_plan, fuel_helpers) catch {
+  plan_stack_checked(original, sites, growth, fuel_plan, config, fuel_helpers) catch {
     StackError(reason) => Err(StackAnalysisFailed(reason))
   }
 }
@@ -476,6 +492,7 @@ fn plan_stack_checked(
   sites : StackSites,
   growth : GrowthPlan,
   fuel_plan : Array[FuelFunctionPlan],
+  config : StackConfig,
   fuel_helpers : Int32,
 ) -> Result[StackPlan, InstrumentError] raise StackAuditError {
   let count = sites.entries.length()
@@ -543,6 +560,8 @@ fn plan_stack_checked(
   Ok({
     sites,
     costs,
+    max_units: config.max_units,
+    max_depth: config.max_depth,
     first_type,
     first_function,
     types,
@@ -560,19 +579,10 @@ fn apply_stack(
   fuel : FuelState,
   plan : StackPlan,
   config : StackConfig,
-  packed~ : Bool = false,
   reuse_checked_bound~ : Bool = false,
   stage~ : (String) -> Unit = fn(_) { () },
 ) -> Result[PassResult, InstrumentError] {
-  build_stack_module(
-    metered,
-    fuel,
-    plan,
-    config,
-    packed,
-    reuse_checked_bound,
-    stage~,
-  ) catch {
+  build_stack_module(metered, fuel, plan, config, reuse_checked_bound, stage~) catch {
     StackError(reason) => Err(StackAnalysisFailed(reason))
   }
 }
@@ -583,7 +593,6 @@ fn build_stack_module(
   fuel : FuelState,
   plan : StackPlan,
   config : StackConfig,
-  packed : Bool,
   reuse_checked_bound : Bool,
   stage~ : (String) -> Unit = fn(_) { () },
 ) -> Result[PassResult, InstrumentError] raise StackAuditError {
@@ -611,25 +620,25 @@ fn build_stack_module(
   types.append(plan.types)
   let global_base = imported_global_count(metered) +
     defined_global_count(metered)
-  let packed = packed &&
-    config.max_units <= MAX_PACKED_STACK_COUNTER &&
-    config.max_depth <= MAX_PACKED_STACK_COUNTER &&
-    plan.costs.all(fn(cost) { 0L < cost && cost <= MAX_PACKED_STACK_COUNTER })
   let globals = StackGlobals::{
     units: stack_global(global_base),
     depth: stack_global(global_base + 1),
     code: fuel.trap_global,
     site: fuel.trap_site_global,
-    packed,
   }
   let rewrite = StackRewrite::{
     original_count: count,
+    imported_count: if fuel.fuel_v2 {
+      imported
+    } else {
+      0
+    },
     costs: plan.costs,
     leaves: Array::makei(count, fn(i) {
-      packed && i >= imported && sites.calls[i].is_empty()
+      i >= imported && sites.calls[i].is_empty()
     }),
     globals,
-    reuse_checked_bound: packed && reuse_checked_bound,
+    reuse_checked_bound,
     indirect_types: plan.indirect_types,
   }
   for i in imported..<count {
@@ -643,7 +652,14 @@ fn build_stack_module(
       new_locals.push(@lib.ValType::i32())
     }
     let cursor = Ref(0)
-    let updated = rewrite.body(body, sites.calls[i], cursor, temp, 0L)
+    let (updated, _, _) = rewrite.body(
+      body,
+      sites.calls[i],
+      cursor,
+      temp,
+      0L,
+      true,
+    )
     if cursor.val != sites.calls[i].length() {
       raise StackError("Fuel/Growth dropped an original call")
     }

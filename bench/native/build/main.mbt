@@ -26,15 +26,8 @@ fn main raise {
   }
   let fuel = @core.FuelConfig::new(9223372036854775807L).unwrap()
   let codegen = match args[1] {
-    "fuel" | "p0" => @core.P0
-    "p1" => @core.P1
-    "p2" => @core.P2
-    "p2-prefix" => @core.P2Prefix
-    "join-span" => @core.JoinSpan
-    "join-span-cached" => @core.JoinSpanCached
-    "join-span-compact" => @core.JoinSpanCompact
-    "join-span-compact-v2" => @core.JoinSpanCompactV2
-    _ => abort("unknown build variant")
+    "fuel" | "fuel-v2" => @core.FuelV2
+    _ => abort("unsupported build variant; use fuel-v2 or reproduce retired layouts from their historical checkout")
   }
   let config = @core.InstrumentConfig::new(
     fuel,

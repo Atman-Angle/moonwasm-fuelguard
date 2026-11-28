@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from integration.generated.check import FUEL_V2_MARKER
 from integration.policy.check import HEADER, section
 from integration.stack_pass import check as stack
 
@@ -19,7 +20,7 @@ BASE = runtime.ROOT / "_build/s13"
 OUT = runtime.acceptance_directory() or BASE
 MARKER_NAME = b"fuelguard.instrumented"
 MARKER = (b"production-v1|fuel-v1|diagnostics-v1|metering=per-instruction"
-          b"|growth=growth-v1|stack=stack-v1")
+          b"|growth=growth-v1|stack=stack-v2")
 TRUST_REQUIREMENT = "Use only trusted artifacts from the built-in production-v1 pipeline."
 FD_WRITE = "wasi_snapshot_preview1.fd_write"
 WASI_WRITE = ("--wasi", "--allow-import", FD_WRITE, "--wasi-stdout")
@@ -45,7 +46,8 @@ def resource_traps():
     call = ("--invoke", "go")
     fuel = protected("fuel", '(module (func (export "go") (result i32) i32.const 20 i32.const 22 i32.add))',
                      fuel=2)
-    run("fuel-trap", fuel, call, exit_code=1, diagnostic="resource-trap code=1 site=4")
+    site = 2 if stack.CODEGEN == "fuel-v2" else 4
+    run("fuel-trap", fuel, call, exit_code=1, diagnostic=f"resource-trap code=1 site={site}")
     memory = protected("memory", '(module (memory 1 1) (func (export "go") (param i32) '
                        '(result i32) local.get 0 memory.grow))',
                        flags=("--max-memory-pages", 1))
@@ -91,10 +93,12 @@ def first_entry_budget():
                 diagnostic="resource-trap code=1 site=9")
 
 
-def diagnostic_fixture(code, site, marker=MARKER):
+def diagnostic_fixture(code, site, marker=None):
     # A test producer deliberately constructs diagnostic states that the
     # real instrumenter cannot emit. Diagnostic globals begin at zero.
     name = f"diagnostic-{code}-{site}"
+    if marker is None:
+        marker = FUEL_V2_MARKER if stack.CODEGEN == "fuel-v2" else MARKER
     raw = stack.compile_wat(name + "-raw", f"""(module
       (global (mut i64) (i64.const 5000))
       (global $code (export "__moonwasm_trap_code") (mut i32) (i32.const 0))
@@ -218,7 +222,8 @@ def stack_profile_and_marker(scalar):
                 "--profile", "fuel-growth-v1"], runtime.ok)
     run("compat-marker", older, exit_code=2, diagnostic="unsupported FuelGuard profile/model/ABI")
     duplicate = OUT / "duplicate-marker.wasm"
-    duplicate.write_bytes(scalar.read_bytes() + section(0, bytes([len(MARKER_NAME)]) + MARKER_NAME + MARKER))
+    marker = FUEL_V2_MARKER if stack.CODEGEN == "fuel-v2" else MARKER
+    duplicate.write_bytes(scalar.read_bytes() + section(0, bytes([len(MARKER_NAME)]) + MARKER_NAME + marker))
     run("duplicate-marker", duplicate, exit_code=2, diagnostic="duplicate")
     malformed = OUT / "truncated.wasm"
     malformed.write_bytes(HEADER + b"\x01\x02\x01")
@@ -288,7 +293,8 @@ def execution_control():
 def main():
     global RUNNER
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--codegen", choices=("p0", "p1", "p2", "p2-prefix", *stack.JOIN_LAYOUTS), default="p0")
+    parser.add_argument("--codegen", choices=("p0", "p1", "p2", "p2-prefix", *stack.JOIN_LAYOUTS,
+                                             "fuel-v2"), default="fuel-v2")
     stack.CODEGEN = parser.parse_args().codegen
     assert platform.system() == "Linux" and platform.machine() == "x86_64"
     OUT.mkdir(parents=True, exist_ok=True)
@@ -318,7 +324,7 @@ def main():
                 lambda code, out, err: code == 0 and err == "" and TRUST_REQUIREMENT in out
                 and "The marker identifies the artifact format. The caller verifies provenance." in out)
     resource_traps()
-    if stack.CODEGEN in stack.JOIN_LAYOUTS:
+    if stack.CODEGEN in (*stack.JOIN_LAYOUTS, "fuel-v2"):
         first_entry_budget()
     native_failures()
     scalar = wasi_and_values()

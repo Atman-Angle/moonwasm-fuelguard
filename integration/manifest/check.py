@@ -1,15 +1,19 @@
-"""Verify S14's CLI, manifest bytes and diagnostic coordinates in both engines."""
+"""Verify the delivery schema, CLI migration, and diagnostic sites in both engines."""
+import hashlib
 import json
+import struct
 import sys
 import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from integration.stack_pass import check as stack
+from bench import dataset
+from integration.fuel_v2.workloads import SPAN_SECTION
 
 runtime = stack.runtime
 FLAGS = (
-    "--profile", "production-v1", "--cost-model", "fuel-v1",
+    "--profile", "production-v1", "--cost-model", "fuel-v2",
     "--fuel", stack.MAX, "--max-stack-units", 10000, "--max-call-depth", 1,
     "--max-memory-pages", 1, "--max-table-elements", 1,
     "--allow-import", "spectest.print_i32", "--allow-import", "spectest.global_i32",
@@ -36,60 +40,13 @@ def instrument(name, source, flags=FLAGS, *, error=None, report=True):
     doc = json.loads(manifest.read_bytes())
     assert doc["input_sha256"] == runtime.sha256(source)
     assert doc["output_sha256"] == runtime.sha256(wasm)
-    assert "passes: " + ", ".join(doc["passes"]) in summary
-    assert not {"time", "timestamp", "status", "test_result"} & doc.keys()
+    stages = STAGES if doc["instrumentation"]["profile"] == "production-v1" else STAGES[:2]
+    assert "passes: " + ", ".join(stages) in summary
+    assert set(doc) == {"schema", "tool_version", "input_sha256", "output_sha256",
+                        "deterministic", "instrumentation"}
+    assert doc["deterministic"] is True
+    runtime.run(f"verify-{name}", ["moonrun", TOOL, "verify", wasm, "--report", manifest], runtime.ok)
     return wasm, manifest, doc
-
-
-def site(sites, id_, function, ordinal, opcode):
-    assert sites[id_] == {
-        "id": id_, "function_index": function, "kind": "instruction",
-        "first_ordinal": ordinal, "last_ordinal": ordinal, "opcode": opcode,
-    }
-
-
-def check_sites(wasm, doc):
-    details = doc["instrumentation"]
-    sites = {item["id"]: item for item in details["sites"]}
-    assert [item["id"] for item in details["sites"]] == list(range(1, 12))
-    assert sites[1] == {"id": 1, "function_index": 0, "kind": "entry"}
-    assert sites[5] == {"id": 5, "function_index": 2, "kind": "entry"}
-    site(sites, 7, 2, 1, "if")
-    site(sites, 9, 2, 3, "memory.grow")
-    site(sites, 11, 2, 5, "call")
-    stack.run("growth-site", wasm, stack.trap_check(stack.invoke("go", 1), 2, 9))
-    stack.run("depth-site", wasm, stack.trap_check(stack.invoke("go", 0), 5, 11))
-
-
-def check_appended(source, wasm, details):
-    def read_u32(data, pos):
-        value = 0
-        for shift in range(0, 32, 7):
-            byte = data[pos]
-            pos += 1
-            value |= (byte & 0x7f) << shift
-            if byte < 0x80:
-                return value, pos
-        raise AssertionError("invalid section length or count")
-
-    def section_counts(path):
-        data = path.read_bytes()
-        pos, counts = 8, {}
-        while pos < len(data):
-            section = data[pos]
-            size, start = read_u32(data, pos + 1)
-            if section in (1, 3, 6):
-                counts[section] = read_u32(data, start)[0]
-            pos = start + size
-        return counts
-
-    before, after = section_counts(source), section_counts(wasm)
-    appended = details["appended"]
-    for key, section, imports in (("types", 1, 0), ("functions", 3, 1), ("globals", 6, 1)):
-        count = before.get(section, 0)
-        assert appended[key] == {"first_index": count + imports, "count": after[section] - count}
-    assert appended["exports"] == ["__moonwasm_trap_code", "__moonwasm_trap_site"]
-    assert appended["custom_sections"] == ["fuelguard.instrumented"]
 
 
 def check_table_sites():
@@ -104,30 +61,60 @@ def check_table_sites():
       (func (export "go") (type $sig) i32.const 0 call_indirect (type $sig))
       (func $mv_fn (type $mv) local.get 0 i64.const 7))""")
     flags = (*FLAGS[:10], "--max-table-elements", 1)
-    wasm, _, doc = instrument("indirect", source, flags)
-    details = doc["instrumentation"]
-    features = details["features"]
-    assert features["has_start"] and features["has_multi_value_signature"]
-    # S25: SIMD valtypes are refused, so declared types never include v128.
-    assert "v128" not in set(features["declared_value_types"])
-    assert features["tables"] == [{"element_type": "funcref", "fixed_size": True}]
-    sites = {item["id"]: item for item in details["sites"]}
-    assert sites[2] == {"id": 2, "function_index": 1, "kind": "entry"}
-    site(sites, 6, 2, 1, "call_indirect")
+    wasm, _, _ = instrument("indirect", source, flags)
     stack.run("indirect-site", wasm, stack.trap_check(stack.invoke("go"), 5, 6))
 
     source = stack.compile_wat("table-grow-source", """(module
       (table 1 externref)
       (func (export "go") (result i32) ref.null extern i32.const 1 table.grow 0))""")
-    wasm, _, doc = instrument("table-grow", source, flags)
-    details = doc["instrumentation"]
-    assert details["features"]["tables"] == [{"element_type": "externref", "fixed_size": False}]
-    site({item["id"]: item for item in details["sites"]}, 4, 0, 2, "table.grow")
+    wasm, _, _ = instrument("table-grow", source, flags)
     stack.run("table-grow-site", wasm, stack.trap_check(stack.invoke("go"), 3, 4))
+
+
+def check_span_proof(flags):
+    source = stack.compile_wat("span-proof-source", '(module (func (export "go") nop nop nop))')
+    wasm, _, doc = instrument("span-proof", source, flags)
+    proof, = dataset.wasm_custom_sections(wasm, SPAN_SECTION)
+    row = struct.pack("<iiiq", 0, 2, 3, 3)
+    assert proof == hashlib.sha256(row).digest() + struct.pack("<i", 4)
+    for label, old, new, message in (
+        ("guard-weight", b"\x42\x03\x7d", b"\x42\x04\x7d", "do not match the Fuel v2 span proof"),
+        # The local-coalescing pass emits a success-first if/else around this debit.
+        ("guard-site", b"\x04\x40\x05\x41\x02\x10\x01\x0b",
+         b"\x04\x40\x05\x41\x03\x10\x01\x0b",
+         "do not match the Fuel v2 span proof"),
+        ("final-site", proof, proof[:32] + struct.pack("<i", 3), "do not match the Fuel v2 span proof"),
+        ("empty-proof", proof, hashlib.sha256(b"").digest() + bytes(4), "nonempty function has no Fuel v2 span bound"),
+        ("missing-proof", SPAN_SECTION, b"x" * len(SPAN_SECTION), "missing or malformed Fuel v2 span proof"),
+    ):
+        reject_changed_wasm(wasm, doc, label, old, new, message)
+
+    source = stack.compile_wat("cached-source", '''(module
+      (func (export "go") (local i64) i32.const 1 if nop end nop))''')
+    wasm, _, doc = instrument("cached", source, flags)
+    reject_changed_wasm(wasm, doc, "wrong-cache-local",
+                        b"\x20\x01\x42\x02\x7d\x22\x01", b"\x20\x00\x42\x02\x7d\x22\x00",
+                        "malformed Wasm Fuel v2 metering guard")
+    source = stack.compile_wat("empty-export-source", '(module (func (export "go")))')
+    instrument("empty-export", source, flags)
+
+
+def reject_changed_wasm(wasm, doc, label, old, new, message):
+    data = wasm.read_bytes()
+    assert data.count(old) == 1, label
+    changed = OUT / f"{label}.wasm"
+    changed.write_bytes(data.replace(old, new, 1))
+    runtime.run(f"validate-{label}", ["wasm-tools", "validate", changed], runtime.ok)
+    manifest = changed.with_suffix(".json")
+    manifest.write_text(json.dumps(dict(doc, output_sha256=runtime.sha256(changed))), encoding="utf-8")
+    runtime.run(f"reject-{label}", ["moonrun", TOOL, "verify", changed, "--report", manifest],
+                lambda code, out, _err: code == 2 and message in out)
 
 
 def main():
     global OUT, TOOL
+    if not __debug__:
+        raise SystemExit("Manifest verification requires Python assertions enabled")
     base = runtime.ROOT / "_build/s14"
     base.mkdir(parents=True, exist_ok=True)
     OUT = Path(tempfile.mkdtemp(dir=base, prefix="run-"))
@@ -150,7 +137,11 @@ def main():
         if (result i32) i32.const 1 memory.grow
         else i32.const 0 call $leaf end))""")
 
-    runs = [instrument(f"same-{i}", source) for i in range(3)]
+    # The omitted selectors and either explicit fuel-v2 selector produce identical bytes.
+    default = FLAGS[:2] + FLAGS[4:]
+    runs = [instrument(f"same-{i}", source, flags) for i, flags in enumerate((
+        default, FLAGS, (*default, "--codegen", "fuel-v2"),
+    ))]
     wasm, manifest, doc = runs[0]
     for other_wasm, other_manifest, _ in runs[1:]:
         assert other_wasm.read_bytes() == wasm.read_bytes()
@@ -159,14 +150,13 @@ def main():
     reordered = FLAGS[:-4] + FLAGS[-2:] + FLAGS[-4:-2] + FLAGS[-2:]
     _, reordered_report, _ = instrument("reordered-imports", source, reordered)
     assert reordered_report.read_bytes() == manifest.read_bytes()
-    assert doc["tool_version"] == version and doc["schema"] == "fuelguard-manifest-v1"
-    assert doc["passes"] == STAGES
+    assert doc["tool_version"] == version and doc["schema"] == "fuelguard-manifest-v2"
     details = doc["instrumentation"]
-    assert [details[key] for key in ("profile", "fuel_model", "stack_model", "growth_model",
-                                     "diagnostics_abi", "codegen")] == [
-        "production-v1", "fuel-v1", "stack-v1", "growth-v1", "diagnostics-v1",
-        "inline-per-instruction-v1",
-    ]
+    assert {key: value for key, value in details.items() if key != "config"} == {
+        "profile": "production-v1", "fuel_model": "fuel-v2", "stack_model": "stack-v2",
+        "growth_model": "growth-v1", "diagnostics_abi": "diagnostics-v1",
+        "codegen": "fuel-v2-inline-v1",
+    }
     config = details["config"].copy()
     allowed = config.pop("allowed_imports")
     assert sorted((entry["module"], entry["name"]) for entry in allowed) == [
@@ -176,20 +166,27 @@ def main():
         "fuel": str(stack.MAX), "max_stack_units": "10000", "max_call_depth": "1",
         "max_memory_pages": 1, "max_table_elements": 1,
     }
-    assert details["features"]["memory_count"] == details["features"]["table_count"] == 1
-    assert "memory.grow" in details["features"]["function_body_opcodes"]
-    check_appended(source, wasm, details)
-    check_sites(wasm, doc)
+    stack.run("growth-site", wasm, stack.trap_check(stack.invoke("go", 1), 2, 9))
+    stack.run("depth-site", wasm, stack.trap_check(stack.invoke("go", 0), 5, 11))
+
+    for label, change, diagnostic in (
+        ("swapped-stack-model", {"stack_model": "stack-v1"}, "incomplete manifest"),
+        ("overflow-stack-config", {"config": dict(details["config"], max_call_depth="2147483648")},
+         "incomplete manifest"),
+    ):
+        tampered = OUT / f"{label}.json"
+        tampered.write_text(json.dumps(dict(doc, instrumentation=dict(details, **change))), encoding="utf-8")
+        runtime.run(label, ["moonrun", TOOL, "verify", wasm, "--report", tampered],
+                    lambda code, out, _err: code == 2 and diagnostic in out)
 
     low_fuel = FLAGS[:5] + (1,) + FLAGS[6:]
-    low, _, low_doc = instrument("low-fuel", source, low_fuel)
-    assert low_doc["instrumentation"]["sites"] == details["sites"]
-    stack.run("fuel-site", low, stack.trap_check(stack.invoke("go", 1), 1, 7))
+    low, _, _ = instrument("low-fuel", source, low_fuel)
+    stack.run("fuel-site", low, stack.trap_check(stack.invoke("go", 1), 1, 6))
     low_stack = FLAGS[:7] + (1,) + FLAGS[8:]
     low, _, _ = instrument("low-stack", source, low_stack)
     stack.run("entry-site", low, stack.trap_check(stack.invoke("go", 1), 4, 5))
 
-    instrument("unknown-model", source, FLAGS[:3] + ("fuel-v2",) + FLAGS[4:], error="unknown --cost-model")
+    instrument("unknown-model", source, FLAGS[:3] + ("fuel-v3",) + FLAGS[4:], error="unknown --cost-model")
     instrument("unknown-profile", source, ("--profile", "production-v2", *FLAGS[2:]), error="unknown --profile")
     instrument("unknown-option", source, (*FLAGS, "--mystery"), error="unknown option")
     instrument("missing-report-value", source, (*FLAGS, "--report"), error="missing value for --report", report=False)
@@ -200,7 +197,15 @@ def main():
                error="--report must differ", report=False)
     instrument("missing-memory", source, FLAGS[:10] + FLAGS[12:], error="requires --max-memory-pages")
     instrument("missing-table", source, FLAGS[:12] + FLAGS[14:], error="requires --max-table-elements")
-    instrument("duplicate-model", source, (*FLAGS, "--cost-model", "fuel-v1"), error="duplicate --cost-model")
+    instrument("duplicate-model", source, (*FLAGS, "--cost-model", "fuel-v2"), error="duplicate --cost-model")
+    for option, retired in (
+        ("--codegen", ("p0", "P1", "p2", "p2-prefix", "join-span", "join-span-cached",
+                       "join-span-compact", "join-span-compact-v2", "join-span-compact-next")),
+        ("--cost-model", ("fuel-v1", "fuel-v1.2", "fuel-v1-experimental")),
+    ):
+        for value in retired:
+            instrument(f"retired-{value}", source, (*default, option, value),
+                       error=f"retired {option} '{value}'; use the default fuel-v2")
     instrument("ambiguous-import", source, (*FLAGS, "--allow-import", "a.b.c"), error="ambiguous allow-import")
     instrument("reinstrument", wasm, error="FuelGuard marker")
 
@@ -211,13 +216,21 @@ def main():
         {"module": "--env", "name": "fn"},
     ]
 
-    _, _, compat = instrument("fuel-growth", source, ("--profile", "fuel-growth-v1", *FLAGS[2:6], *FLAGS[10:]))
-    assert compat["passes"] == STAGES[:2]
+    dotted_import = stack.compile_wat("dotted-import", '(module (import "a.b" "c" (func)))')
+    _, _, dotted = instrument("allow-dotted-import", dotted_import,
+                              (*FLAGS[:10], "--allow-import-pair", "a.b", "c"))
+    assert dotted["instrumentation"]["config"]["allowed_imports"] == [
+        {"module": "a.b", "name": "c"},
+    ]
+    instrument("reject-different-import-pair", dotted_import,
+               (*FLAGS[:10], "--allow-import-pair", "a", "b.c"), error="import not allowed")
+
+    _, _, compat = instrument("fuel-growth", source, ("--profile", "fuel-growth-v1", *FLAGS[4:6], *FLAGS[10:]))
     assert compat["instrumentation"]["config"]["max_call_depth"] is None
-    assert all(item["kind"] == "instruction" for item in compat["instrumentation"]["sites"])
+    assert compat["instrumentation"]["fuel_model"] == "fuel-v1"
     minimal = stack.compile_wat("minimal", "(module)")
     _, _, legacy = instrument("legacy", minimal, ("--profile", "legacy", "--fuel", 10))
-    assert legacy["passes"] == STAGES[:2] and legacy["instrumentation"]["stack_model"] is None
+    assert legacy["instrumentation"]["stack_model"] is None
 
     zero_source = stack.compile_wat("zero-source", '(module (memory 0) (table 0 0 funcref))')
     for option, other in (("--max-memory-pages", "--max-table-elements"),
@@ -229,7 +242,8 @@ def main():
     assert zero["instrumentation"]["config"]["max_memory_pages"] == 0
     assert zero["instrumentation"]["config"]["max_table_elements"] == 0
     check_table_sites()
-    print("S14 manifest and diagnostic checks passed", flush=True)
+    check_span_proof(default)
+    print("Manifest, span proof, migration and diagnostic checks passed", flush=True)
 
 
 if __name__ == "__main__":

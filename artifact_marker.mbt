@@ -2,10 +2,11 @@
 fn builtin_artifact_marker(
   profile : InputProfile,
   codegen : CodegenLayout,
+  stack_model~ : String = stack_model_version,
 ) -> Bytes {
   let (name, suffix) = match profile {
-    ProductionV1 => ("production-v1", "|stack=" + stack_model_version)
-    FuelGrowthV1 => ("fuel-growth-v1", "|stack-audit=" + stack_model_version)
+    ProductionV1 => ("production-v1", "|stack=" + stack_model)
+    FuelGrowthV1 => ("fuel-growth-v1", "|stack-audit=" + stack_model)
     Legacy => ("legacy", "")
   }
   let layout = if codegen is P0 { "" } else { "|codegen=" + codegen.version() }
@@ -21,11 +22,12 @@ fn builtin_artifact_marker(
 }
 
 ///|
-/// Validate the selected built-in profile's artifact marker.
+/// Validate the selected profile and, when supplied, the manifest's stack version.
 pub fn verify_builtin_artifact(
   bytes : Bytes,
   profile : InputProfile,
   codegen? : CodegenLayout,
+  stack_model? : String,
 ) -> Result[Unit, InstrumentError] {
   try {
     let reader = InputReader::{ bytes, pos: 0, end: bytes.length(), }
@@ -39,19 +41,35 @@ pub fn verify_builtin_artifact(
         UnsupportedFeature("shared or hybrid codegen requires production-v1"),
       )
     }
-    let expected_payloads = match (profile, codegen) {
+    let layouts = match (profile, codegen) {
       (ProductionV1, None) =>
         [
-          builtin_artifact_marker(profile, P0),
-          builtin_artifact_marker(profile, P1),
-          builtin_artifact_marker(profile, P2),
-          builtin_artifact_marker(profile, P2Prefix),
-          builtin_artifact_marker(profile, JoinSpan),
-          builtin_artifact_marker(profile, JoinSpanCached),
-          builtin_artifact_marker(profile, JoinSpanCompact),
-          builtin_artifact_marker(profile, JoinSpanCompactV2),
+          P0,
+          P1,
+          P2,
+          P2Prefix,
+          JoinSpan,
+          JoinSpanCached,
+          JoinSpanCompact,
+          JoinSpanCompactV2,
+          FuelV2,
         ]
-      _ => [builtin_artifact_marker(profile, codegen.unwrap_or(P0))]
+      _ => [codegen.unwrap_or(P0)]
+    }
+    let versions = match stack_model {
+      Some(version) if !(profile is Legacy) &&
+        (version == stack_model_version || version == "stack-v1") => [version]
+      Some(_) => raise Refused(UnsupportedFeature("unsupported stack model"))
+      None if profile is Legacy => [stack_model_version]
+      None => [stack_model_version, "stack-v1"]
+    }
+    let expected_payloads = []
+    for layout in layouts {
+      for version in versions {
+        expected_payloads.push(
+          builtin_artifact_marker(profile, layout, stack_model=version),
+        )
+      }
     }
     let mut marked = false
     while reader.pos < bytes.length() {

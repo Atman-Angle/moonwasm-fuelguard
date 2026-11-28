@@ -18,6 +18,7 @@ OUT = runtime.acceptance_directory() or runtime.ROOT / "_build/s11-stack"
 BUILT_TOOL = runtime.ROOT / "_build/wasm/debug/build/cmd/instrument/instrument.wasm"
 TOOL = BUILT_TOOL
 MAX = (1 << 63) - 1
+PACKED_MAX = (1 << 31) - 1
 CODEGEN = "p0"
 
 
@@ -25,7 +26,7 @@ def charge_helper_offset():
     # The reference fixtures below contain charged, loop-free functions.
     if CODEGEN in ("join-span-compact", "join-span-compact-v2"):
         return 2
-    return int(CODEGEN in ("p1", *JOIN_LAYOUTS))
+    return int(CODEGEN in ("p1", "fuel-v2", *JOIN_LAYOUTS))
 
 
 def build_instrument(label):
@@ -47,7 +48,7 @@ def compile_wat(name, wat):
     return runtime.artifact(name, target)
 
 
-def instrument(name, source, units=MAX, depth=MAX, fuel=MAX, flags=()):
+def instrument(name, source, units=PACKED_MAX, depth=PACKED_MAX, fuel=MAX, flags=()):
     target = OUT / f"{name}.wasm"
     target.unlink(missing_ok=True)
     note = runtime.run(f"instrument-{name}", [
@@ -59,7 +60,7 @@ def instrument(name, source, units=MAX, depth=MAX, fuel=MAX, flags=()):
     caps = {}
     for index, actual, shared in re.findall(r"stack function=(\d+).*? A=(\d+) C=(\d+)", note):
         a, c = int(actual), int(shared)
-        assert 0 < a <= c, note
+        assert 0 < a <= c <= PACKED_MAX, note
         caps[int(index)] = c
     assert caps, note
     return runtime.artifact(name, target), caps
@@ -67,6 +68,17 @@ def instrument(name, source, units=MAX, depth=MAX, fuel=MAX, flags=()):
 
 def print_wasm(name, path):
     return runtime.run(f"print-{name}", ["wasm-tools", "print", path], runtime.ok)
+
+
+def packed_stack_initial(name, path):
+    text = print_wasm(name, path)
+    code = int(re.search(r'\(export "__moonwasm_trap_code" \(global (\d+)\)\)', text)[1])
+    balance = code + 2
+    match = re.search(
+        rf'\(global \(;{balance};\) \(mut i64\) i64\.const (-?\d+)\)', text
+    )
+    assert match, text
+    return int(match[1])
 
 
 def wast_module(path):
@@ -128,7 +140,7 @@ def direct():
         ("stack-minus-one", exact - 1, 2, MAX, 4, 6),
         ("depth-minus-one", exact, 1, MAX, 5, 6),
         ("stack-before-depth", exact - 1, 1, MAX, 4, 6),
-        ("call-fuel-first", exact - 1, 1, 3, 1, 6),
+        ("call-fuel-first", exact - 1, 1, 3, 1, 5 if CODEGEN == "fuel-v2" else 6),
         ("export-before-fuel", costs[1] - 1, 2, 1, 4, 4),
     ):
         output, _ = instrument(f"direct-{name}", original, units, depth, fuel)
@@ -180,7 +192,8 @@ def indirect():
         # natively after Fuel and leave the diagnostic globals untouched.
         run(f"indirect-native-{name}", low, trap_check(invoke("ind", 17, slot), 0, 0, message))
     fuel_low, _ = instrument("indirect-fuel-first", source, exact - 1, 1, 6, flags)
-    run("indirect-fuel-first", fuel_low, trap_check(invoke("ind", 17, 6), 1, 9))
+    run("indirect-fuel-first", fuel_low,
+        trap_check(invoke("ind", 17, 6), 1, 7 if CODEGEN == "fuel-v2" else 9))
 
 
 def starts():
@@ -199,6 +212,25 @@ def starts():
             returns(invoke("boot")), returns(invoke("peek"), ("i32", 42)))
     low, _ = instrument("start-stack-low", source, costs[0] - 1, 1)
     wast("start-stack-low", f'(assert_trap {wast_module(low)} "unreachable")', 1)
+
+
+def reused_reservation():
+    source = compile_wat("reuse-source", """(module
+      (func $leaf (param i32) (result i32) local.get 0)
+      (func (export "reuse") (param i32) (result i32)
+        local.get 0 call $leaf drop
+        local.get 0 call $leaf))""")
+    _, costs = instrument("reuse-audit", source, units=1000, depth=2)
+    summary = (OUT / "instrument-reuse-audit.stdout").read_text(encoding="utf-8")
+    assert "stack audit: stack-v2" in summary, summary
+    max_cost = max(1000, *costs.values())
+    step = 1 << (max_cost.bit_length() + 1)
+    assert packed_stack_initial("reuse-audit", OUT / "reuse-audit.wasm") == 1000 + 2 * step
+    exact = costs[0] + costs[1]
+    output, _ = instrument("reuse-exact", source, exact, 2)
+    run("reuse-exact", output,
+        returns(invoke("reuse", 19), ("i32", 19)),
+        returns(invoke("reuse", 23), ("i32", 23)))
 
 
 def imported():
@@ -298,10 +330,27 @@ def frozen_workloads():
 
 
 def workloads():
+    if not __debug__:
+        raise RuntimeError("stack workload verification requires Python assertions enabled")
     flags = ("--allow-import", "wasi_snapshot_preview1.fd_write",
              "--max-memory-pages", 64, "--max-table-elements", 64)
     for name, source, expected, units, depth in frozen_workloads():
-        output, _ = instrument(f"workload-{name}", source, units=units, depth=depth, flags=flags)
+        pairs = []
+        for repeat in range(3):
+            label = f"workload-{name}" if repeat == 0 else f"workload-{name}-{repeat}"
+            report = OUT / f"{label}.json"
+            report.unlink(missing_ok=True)
+            output, costs = instrument(label, source, units=units, depth=depth,
+                                       flags=(*flags, "--report", report))
+            runtime.run(f"verify-{label}", ["moonrun", TOOL, "verify", output, "--report", report],
+                        runtime.ok)
+            runtime.artifact(f"{label}-report", report)
+            pairs.append((output, runtime.sha256(output), runtime.sha256(report)))
+        output, wasm_hash, report_hash = pairs[0]
+        assert all(pair[1:] == (wasm_hash, report_hash) for pair in pairs)
+        max_cost = max(units, *costs.values())
+        step = 1 << (max_cost.bit_length() + 1)
+        assert packed_stack_initial(f"packed-workload-{name}", output) == units + depth * step
         for engine in ("wasmoon", "wasmtime"):
             runtime.run(f"{engine}-workload-{name}", runtime.invoke(engine, output),
                         lambda code, out, _err: code == 0 and out == expected)
@@ -315,17 +364,34 @@ def options():
         ("legacy-stack", ["--max-stack-units", 1, "--max-call-depth", 1,
                            "--profile", "legacy"], "require production-v1"),
     ):
-        output = OUT / f"{name}.wasm"
-        output.unlink(missing_ok=True)
-        runtime.run(name, ["moonrun", TOOL, source, "-o", output, "--fuel", 1000, *args],
-                    lambda code, out, err: code == 2 and message in out + err)
-        assert not output.exists()
+        reject_options(name, source, args, message)
+    for bound in (PACKED_MAX + 1, MAX):
+        for field, units, depth in (
+            ("units", bound, 1),
+            ("depth", 1, bound),
+        ):
+            reject_options(f"oversize-{field}-{bound}", source,
+                           ["--max-stack-units", units, "--max-call-depth", depth],
+                           "1..=2147483647")
+
+
+def reject_options(name, source, args, message):
+    output = OUT / f"{name}.wasm"
+    report = output.with_suffix(".json")
+    for path in (output, report):
+        path.unlink(missing_ok=True)
+    runtime.run(name, ["moonrun", TOOL, source, "-o", output, "--report", report,
+                       "--fuel", 1000, *args],
+                lambda code, out, err: code == 2 and message in out + err)
+    if output.exists() or report.exists():
+        raise RuntimeError(f"{name}: rejected stack configuration produced an artifact")
 
 
 def main():
     global CODEGEN
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--codegen", choices=("p0", "p1", "p2", *JOIN_LAYOUTS), default="p0")
+    parser.add_argument("--codegen", choices=("p0", "p1", "p2", "fuel-v2", *JOIN_LAYOUTS),
+                        default="fuel-v2")
     CODEGEN = parser.parse_args().codegen
     assert platform.system() == "Linux" and platform.machine() == "x86_64"
     runtime.OUT = OUT
@@ -338,6 +404,7 @@ def main():
     runtime.run("version-moon", ["moon", "version"], runtime.ok)
     build_instrument("build-cli")
     direct()
+    reused_reservation()
     indirect()
     starts()
     imported()

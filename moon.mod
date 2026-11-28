@@ -1,6 +1,6 @@
 name = "Atman-Angle/moonwasm-fuelguard"
 
-version = "0.1.0"
+version = "0.2.2"
 
 readme = "README.md"
 
@@ -15,7 +15,7 @@ preferred_target = "wasm"
 description = "Build-time fuel metering and resource guards for MoonBit WebAssembly modules"
 
 import {
-  "jtenner/starshine@0.3.0",
+  "Atman-Angle/fuelguard-codec@0.1.1",
   "moonbitlang/x@0.5.1",
   "moonbitlang/async@0.22.4",
 }

@@ -1,5 +1,10 @@
 # FuelGuard tuning benchmarks
 
+These commands reproduce prototype layout comparisons. The current production
+acceptance criteria are in [FuelGuard production specification v4](../docs/14_FuelGuard生产规格_v4.md).
+Use the historical checkout recorded by each comparison to rebuild its layouts.
+The current production CLI generates Fuel v2.
+
 The frozen [dataset](dataset.json) contains the S01 application inputs F0–F3,
 two tuning microbenchmarks, three construction scales, and five independent
 holdout binaries for S21. The holdout applications vary the inputs or job sizes
@@ -137,8 +142,8 @@ archive's environment record and each worker hash are verified during replay.
 `--compare-join-compact-v2` interleaves the original, `join-span-compact`
 and `join-span-compact-v2` using the same tuning inputs and 30 × 3 pilot.
 It records the three construction scales and reports A19 and A20 for both
-layouts. Formal A17 and default selection require the release procedure in
-[the acceptance plan](../docs/09_验证与验收计划.md).
+layouts. The [archived v3 acceptance plan](../docs/09_验证与验收计划.md)
+documents the A17 and default-selection procedure used for these comparisons.
 
 ## S29 formal layout comparison
 
@@ -147,6 +152,7 @@ layouts. Formal A17 and default selection require the release procedure in
 S25 tuning corpus, the S26 environment lock and the formal 300 × 3 protocol.
 The two workers are rebuilt with nine-module capacity. Supplemental runs
 reuse the initial run's exact binaries and Wasm artifacts.
+Run the following commands from the frozen source snapshot in the [S29 archive](../docs/evidence/S29.md#数据和复现).
 
 ```bash
 python3 -B bench/run.py --compare-s29 --out _build/s29/initial \
@@ -164,6 +170,56 @@ observation. The report includes A17–A20 by layout and retains the A16 checks
 and the two model-specific A18 boundary suites.
 See [S29](../docs/evidence/S29.md) for the selection decision and archive hashes.
 
+## Fuel v2 tuning and independent acceptance
+
+`--compare-fuel-v2` defaults to tuning. It interleaves original, Fuel-only and
+complete protection and emits `tuning_results`. In a tuning report, both
+`final_acceptance` entries and `performance_verdict` are `NOT_RUN`, even
+when every tuning result passes. [S41](../docs/evidence/S41.md) corrects the
+scope of the S37 archive.
+
+After selecting the candidate, use the summarizer to freeze a completed
+Fuel v2 tuning run. The freeze binds the proposal, source, layout, actual
+CLI/build/runtime binaries, toolchain, dataset and configuration digests.
+The instrument CLI's implicit production layout must produce the same Wasm
+as the measured builder. Holdout reuses those frozen binaries and verifies
+the freeze before selecting the holdout inputs. The report records the test
+input hashes and binds the evidence files to the run.
+
+```bash
+python3 -B bench/run.py --compare-fuel-v2 --out _build/perf-tuning \
+  --host-record _build/host.json \
+  --wasmtime-c-api /path/to/wasmtime-v50.0.0-x86_64-linux-c-api
+python3 -B bench/summarize.py _build/perf-tuning --out _build/perf-tuning.json \
+  --freeze-candidate _build/perf-freeze.json
+python3 -B bench/run.py --compare-fuel-v2 --holdout \
+  --candidate-run _build/perf-tuning --candidate-lock _build/perf-freeze.json \
+  --out _build/perf-holdout --host-record _build/host.json \
+  --wasmtime-c-api /path/to/wasmtime-v50.0.0-x86_64-linux-c-api
+python3 -B bench/summarize.py _build/perf-holdout --out _build/perf-holdout.json
+```
+
+The report applies A17 and A19 to the representative applications. Micros,
+compile and construction timings, RSS, Fuel-only and sidecar sizes are
+diagnostic measurements. The historical A20 construction limits appear
+under `engineering_checks`. `FINAL_PASS` certifies A17 and A19 on holdout.
+
+The historical S55 holdout contains representative applications at or above 10
+KiB. For the separate small-size tier, build the production instrumenter and then
+run `python3 -B bench/check-small-size.py <instrument.wasm> <new-evidence-dir>`
+with the MoonBit 1.0 RC toolchain. The script checks the frozen hash of the
+independent scalar MoonBit demo, validates both binaries, verifies the sidecar,
+and reports size and byte hashes. Combine both size tiers for proposal sign-off.
+
+For Fuel v2 the 95% percentile intervals resample whole paired processes,
+keeping their ordered cycles and all variants together. Tuning retains the
+three-process screening design. Holdout uses a fixed 20 processes per
+engine/case/window, each with five warm-ups and 300 measured cycles, and
+10,000 bootstrap draws. A crossing interval fails to establish the
+threshold. The fixed sample size avoids deciding whether to collect more
+data after seeing the interval. Coverage is approximate and depends on
+the independence of worker processes.
+
 ## Windows and statistics
 
 The wasmoon worker reuses a verified native artifact. Wasmtime reuses
@@ -180,19 +236,15 @@ WASI output is captured in process. The Wasmtime C API compile phase includes
 its decoding and validation, and wasmoon reports read/parse/validate,
 native compilation, and native artifact verification separately.
 
-Each independent process loads every variant in the selected comparison and runs one
-seed-permuted order per cycle. Each variant receives 5 warm-ups followed by
-300 timed samples in each of 3 processes. Workload, engine, window, and
-process job order is also seeded. CPU pinning is inherited by every child
-and the workers execute serially. All measured observations are retained.
-`summarize.py` uses paired bootstrap resampling across variants, drawing
-process groups with replacement and then whole interleaved cycles within
-each sampled group. It computes pooled sample medians and p95s using
-linear interpolation, ratios of matching quantiles, and percentile 95%
-intervals from 10,000 seeded replicates. The geometric mean is computed
-across the four application median ratios within a single engine and
-window. Candidate gates compare upper interval bounds to the frozen
-2x and 3x limits.
+Each independent process loads every variant in the selected comparison and
+runs one seed-permuted order per cycle. Workload, engine, window and process
+job order is also seeded. CPU pinning is inherited by every child and workers
+execute serially. All measured observations are retained.
+`summarize.py` computes pooled medians and p95s using linear interpolation and
+takes the ratios of matching quantiles. The geometric mean uses one median
+ratio per representative application within an engine and window. The
+historical pre-v2 comparisons keep their original replay method, which also
+resampled individual interleaved cycles within each drawn process.
 
 Full P0 uses the built-in `inline-per-instruction-v1` path. The phased
 native builder and ordinary Wasm CLI must produce the same bytes. The

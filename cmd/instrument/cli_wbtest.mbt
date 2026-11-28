@@ -13,22 +13,6 @@ test "instrument cli parses required options" {
 }
 
 ///|
-test "instrument cli binds fuel-v1.2 to join-span and rejects crossed versions" {
-  let common = [
-    "in.wasm", "-o", "out.wasm", "--fuel", "10", "--max-stack-units", "5000", "--max-call-depth",
-    "32", "--cost-model",
-  ]
-  let join = common.copy()
-  join.push("fuel-v1.2")
-  assert_true(parse_args(join).unwrap().config.codegen() is @core.JoinSpan)
-  join.append(["--codegen", "p2-prefix"])
-  assert_true(parse_args(join) is Err(_))
-  let old = common.copy()
-  old.append(["fuel-v1", "--codegen", "join-span"])
-  assert_true(parse_args(old) is Err(_))
-}
-
-///|
 test "delivery span scanner rejects a shared charge with nonconstant arguments" {
   let replay = @lib.FuncIdx::new(4U)
   let shared = @lib.FuncIdx::new(5U)
@@ -60,12 +44,62 @@ test "delivery span scanner rejects a shared charge with nonconstant arguments" 
 }
 
 ///|
+test "instrument cli binds fuel-v2 to the site-only layout" {
+  let common = [
+    "in.wasm", "-o", "out.wasm", "--fuel", "10", "--max-stack-units", "5000", "--max-call-depth",
+    "32",
+  ]
+  assert_true(
+    parse_args([..common, "--cost-model", "fuel-v2"]).unwrap().config.codegen()
+    is @core.FuelV2,
+  )
+  assert_true(
+    parse_args([..common, "--codegen", "fuel-v2"]).unwrap().config.codegen()
+    is @core.FuelV2,
+  )
+  assert_true(
+    parse_args(
+      [..common, "--codegen", "join-span-compact-v2", "--cost-model", "fuel-v2"],
+    )
+    is Err(_),
+  )
+}
+
+///|
 test "instrument cli accepts the i64 fuel maximum" {
   let options = parse_args([
     "in.wasm", "-o", "out.wasm", "--fuel", "9223372036854775807", "--max-stack-units",
     "5000", "--max-call-depth", "32",
   ]).unwrap()
   assert_eq(options.config.fuel().budget(), 9_223_372_036_854_775_807L)
+}
+
+///|
+test "instrument cli rejects stack budgets outside the packed 31-bit domain" {
+  let common = ["in.wasm", "-o", "out.wasm", "--fuel", "10"]
+  for
+    (units, depth) in [
+      ("2147483648", "1"),
+      ("1", "2147483648"),
+      ("9223372036854775807", "1"),
+      ("1", "9223372036854775807"),
+    ] {
+    match
+      parse_args(
+        [..common, "--max-stack-units", units, "--max-call-depth", depth],
+      ) {
+      Err(message) => assert_true(message.contains("1..=2147483647"))
+      Ok(_) => fail("accepted an out-of-range stack budget")
+    }
+  }
+  assert_true(
+    parse_args(
+      [
+        ..common, "--max-stack-units", "2147483647", "--max-call-depth", "2147483647",
+      ],
+    )
+    is Ok(_),
+  )
 }
 
 ///|
@@ -247,27 +281,47 @@ async test "instrument file reports a missing input without writing output" {
 }
 
 ///|
-test "codegen is opt-in and refuses unknown, duplicate or incompatible choices" {
+test "the production CLI defaults to fuel-v2 and rejects retired options" {
   let args = [
     "in.wasm", "-o", "out.wasm", "--fuel", "10", "--max-stack-units", "5000", "--max-call-depth",
     "32",
   ]
-  assert_true(parse_args(args).unwrap().config.codegen() is @core.P0)
+  assert_true(parse_args(args).unwrap().config.codegen() is @core.FuelV2)
+  for
+    (option, values) in [
+      (
+        "--codegen",
+        [
+          "p0", "P1", "p2", "p2-prefix", "join-span", "join-span-cached", "join-span-compact",
+          "join-span-compact-v2", "join-span-compact-future",
+        ],
+      ),
+      ("--cost-model", ["fuel-v1", "fuel-v1.2", "fuel-v1-experimental"]),
+    ] {
+    for value in values {
+      let error = parse_args([..args, option, value]).unwrap_err()
+      assert_true(error.contains("retired \{option}"))
+      assert_true(error.contains("original uninstrumented Wasm"))
+    }
+  }
   assert_true(
-    parse_args(args + ["--codegen", "p1"]).unwrap().config.codegen() is @core.P1,
+    parse_args([..args, "--codegen", "p3"])
+    .unwrap_err()
+    .contains("unknown --codegen"),
   )
+  for option in ["--codegen", "--cost-model"] {
+    assert_true(
+      parse_args([..args, option, "fuel-v2", option, "fuel-v2"])
+      .unwrap_err()
+      .contains("duplicate"),
+    )
+  }
   assert_true(
-    parse_args(args + ["--codegen", "p2"]).unwrap().config.codegen() is @core.P2,
-  )
-  assert_true(parse_args(args + ["--codegen", "p3"]) is Err(_))
-  assert_true(
-    parse_args(args + ["--profile", "fuel-growth-v1", "--codegen", "p2"])
-    is Err(_),
-  )
-  assert_true(
-    parse_args(args + ["--codegen", "p0", "--codegen", "p1"]) is Err(_),
-  )
-  assert_true(
-    parse_args(args + ["--profile", "legacy", "--codegen", "p1"]) is Err(_),
+    parse_args([
+      "in.wasm", "-o", "out.wasm", "--fuel", "10", "--profile", "fuel-growth-v1",
+      "--cost-model", "fuel-v2",
+    ])
+    .unwrap_err()
+    .contains("requires --profile production-v1"),
   )
 }

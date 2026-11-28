@@ -1,4 +1,4 @@
-"""Manually calculated examples for the independent v1.2 oracle."""
+"""Manually calculated examples for the independent Fuel v2 oracle."""
 
 import unittest
 
@@ -10,18 +10,18 @@ class JoinVectors(unittest.TestCase):
         plan = spans(tuple(map(Op, ("i32.const", "i32.load", "global.set", "nop"))), 2)
         path = range(2, 6)
         native = {3: Effect(native=True)}
-        self.assertEqual(evaluate(3, plan, path, native), Result(2, 1, 3))
-        self.assertEqual(evaluate(6, plan, path, native), Result(0, 1, 5))
+        self.assertEqual(evaluate(3, plan, path, native), Result(None, 1, 2))
+        self.assertEqual(evaluate(6, plan, path, native), Result(None, 1, 2))
         self.assertEqual(evaluate(7, plan, path, native), Result(0, "native", 3))
         self.assertEqual(evaluate(MAX, plan, path, native), Result(MAX - 7, "native", 3))
 
     def test_control_flow_and_span_length(self):
         linear = (Op("nop"),) * 20
-        self.assertEqual([len(s) for s in spans(linear)], [19, 1])
+        self.assertEqual([len(s) for s in spans(linear)], [20])
         choice = Op("if", (Op("return"),), (Op("nop"),))
         plan = spans((Op("i32.const"), choice, Op("nop")))
         self.assertEqual([len(s) for s in plan], [2, 1, 2])
-        self.assertEqual(evaluate(3, plan, (1, 2, 4, 5)), Result(0, 1, 5))
+        self.assertEqual(evaluate(3, plan, (1, 2, 4, 5)), Result(None, 1, 4))
         target = Op("if", (Op("br", labels=(0,)),), (Op("nop"),))
         self.assertEqual([len(s) for s in spans((Op("i32.const"), target, Op("nop")))],
                          [2, 1, 1, 1])
@@ -29,7 +29,7 @@ class JoinVectors(unittest.TestCase):
     def test_resource_before_dynamic_fee_and_native(self):
         plan = spans((Op("memory.grow"),))
         blocked = {1: Effect(count=-1, current=1, limit=2, native=True)}
-        self.assertEqual(evaluate(7, plan, (1,), blocked), Result(7, 1, 1))
+        self.assertEqual(evaluate(7, plan, (1,), blocked), Result(None, 1, 1))
         self.assertEqual(evaluate(8, plan, (1,), blocked), Result(0, 2, 1))
         self.assertEqual(evaluate(71, plan, (1,), {1: Effect(count=1)}), Result(63, 1, 1))
         self.assertEqual(evaluate(72, plan, (1,), {1: Effect(count=1)}), Result(0))
@@ -39,7 +39,7 @@ class JoinVectors(unittest.TestCase):
         plan = spans((Op("local.get"), choice, Op("nop")), 2)
         self.assertEqual([len(s) for s in plan], [2, 1, 1, 3])
         self.assertEqual(evaluate(5, plan, (2, 3, 6, 7, 8), {7: Effect(output="7")}),
-                         Result(0, 1, 8))
+                         Result(None, 1, 6))
 
     def test_relative_arm_reachability_and_dead_transfers(self):
         tails = (
@@ -74,5 +74,5 @@ class JoinVectors(unittest.TestCase):
         caller = spans((Op("call"), Op("nop")), 2)
         callee = spans((Op("i32.const"), Op("i32.load")), 4)
         effects = {2: Effect(callee=(4, 5)), 5: Effect(native=True)}
-        self.assertEqual(evaluate(7, caller + callee, (2, 3), effects), Result(2, 1, 5))
+        self.assertEqual(evaluate(7, caller + callee, (2, 3), effects), Result(None, 1, 4))
         self.assertEqual(evaluate(8, caller + callee, (2, 3), effects), Result(0, "native", 5))

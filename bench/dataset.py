@@ -11,6 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 BENCH = ROOT / "bench"
 MANIFEST = BENCH / "dataset.json"
 DATASET_SHA256 = "ada027679aaab88d850b33e7129b5b5b9fbbcff2b2bc2e8316560b547aca8836"
+A17_HOLDOUT_MANIFEST = BENCH / "dataset-a17-holdout.json"
+A17_HOLDOUT_SHA256 = "400e7ad784279e175510d0c467dd27f879ac516f204b8808596296cdc7c50f86"
+FUEL_V2_DATASET_HASHES = (DATASET_SHA256, A17_HOLDOUT_SHA256)
 
 
 def sha256(path):
@@ -68,6 +71,32 @@ def wasm_start(path):
                 return index
             source.seek(end)
     return None
+
+
+def instrumentation_markers(path):
+    return wasm_custom_sections(path, b"fuelguard.instrumented")
+
+
+def wasm_custom_sections(path, name):
+    """Read matching custom-section payloads from a core Wasm artifact."""
+    sections = []
+    size = path.stat().st_size
+    with path.open("rb") as source:
+        if source.read(8) != b"\x00asm\x01\x00\x00\x00":
+            raise ValueError(f"not a core Wasm module: {path}")
+        while tag := source.read(1):
+            length = read_uleb(source)
+            end = source.tell() + length
+            if end > size:
+                raise ValueError(f"truncated section: {path}")
+            if tag == b"\x00":
+                name_size = read_uleb(source)
+                if name_size > end - source.tell():
+                    raise ValueError(f"invalid custom section name: {path}")
+                if source.read(name_size) == name:
+                    sections.append(source.read(end - source.tell()))
+            source.seek(end)
+    return sections
 
 
 def check_start(path, case, *, variant="original", original_start=None):

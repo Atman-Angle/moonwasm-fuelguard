@@ -2,7 +2,8 @@
 package "Atman-Angle/moonwasm-fuelguard"
 
 import {
-  "jtenner/starshine/lib",
+  "Atman-Angle/fuelguard-codec/lib",
+  "moonbitlang/core/json",
 }
 
 // Values
@@ -13,6 +14,12 @@ pub const CACHED_JOIN_CODEGEN_VERSION : String = "join-span-packed-cache-v1"
 pub const COMPACT_JOIN_CODEGEN_VERSION : String = "join-span-compact-v1"
 
 pub const COMPACT_JOIN_V2_CODEGEN_VERSION : String = "join-span-compact-v2"
+
+pub const FUEL_V2_CODEGEN_VERSION : String = "fuel-v2-inline-v1"
+
+pub const FUEL_V2_SPAN_SECTION : String = "fuelguard.fuel-v2-spans-v1"
+
+pub const FUEL_V2_VERSION : String = "fuel-v2"
 
 pub const GROWTH_MODEL_VERSION : String = "growth-v1"
 
@@ -56,6 +63,8 @@ pub fn plan_instrumentation(SemanticPlan) -> InstrumentPlan
 
 pub fn preflight_production_wasm(Bytes) -> Result[Unit, InstrumentError]
 
+pub fn resolve_production_site(@lib.Module, Int32) -> Result[DiagnosticSite?, InstrumentError]
+
 pub let stack_model_version : String
 
 pub let trap_export_name : String
@@ -64,7 +73,9 @@ pub let trap_site_export_name : String
 
 pub fn validate_wasm(@lib.Module, String) -> Result[Unit, InstrumentError]
 
-pub fn verify_builtin_artifact(Bytes, InputProfile, codegen? : CodegenLayout) -> Result[Unit, InstrumentError]
+pub fn verify_builtin_artifact(Bytes, InputProfile, codegen? : CodegenLayout, stack_model? : String) -> Result[Unit, InstrumentError]
+
+pub fn verify_fuel_v2_spans(@lib.Module, Int64) -> Result[Unit, String]
 
 pub fn verify_production_artifact(Bytes) -> Result[Unit, InstrumentError]
 
@@ -80,9 +91,16 @@ pub(all) enum CodegenLayout {
   JoinSpanCached
   JoinSpanCompact
   JoinSpanCompactV2
+  FuelV2
 }
 pub fn CodegenLayout::fuel_model(Self) -> String
 pub fn CodegenLayout::version(Self) -> String
+
+pub(all) struct DiagnosticSite {
+  function_index : Int32
+  instruction_ordinal : Int32?
+  opcode : String?
+}
 
 pub struct FuelConfig {
   budget : Int64
@@ -139,10 +157,11 @@ pub struct GuardConfig {
   max_table_elements : Int32?
   imports : Array[(String, String)]
 }
+pub fn GuardConfig::allowed_import_pairs(Self) -> Array[(String, String)]
 pub fn GuardConfig::allowed_imports(Self) -> Array[String]
 pub fn GuardConfig::max_memory_pages(Self) -> Int32?
 pub fn GuardConfig::max_table_elements(Self) -> Int32?
-pub fn GuardConfig::new(max_memory_pages? : Int32?, max_table_elements? : Int32?, allowed_imports? : Array[String]) -> Result[Self, InstrumentError]
+pub fn GuardConfig::new(max_memory_pages? : Int32?, max_table_elements? : Int32?, allowed_imports? : Array[String], allowed_import_pairs? : Array[(String, String)]) -> Result[Self, InstrumentError]
 
 pub struct GuardPass {
   config : GuardConfig
@@ -240,10 +259,10 @@ pub struct PassResult {
   notes : Array[String]
   stack_layout : Array[StackLayout]
   stages : Array[String]
-  manifest_details : Json?
+  manifest_details : @json.Json?
 }
-pub fn PassResult::manifest_details(Self) -> Json?
-pub fn PassResult::new(String, @lib.Module, notes? : Array[String], stack_layout? : Array[StackLayout], stages? : Array[String], manifest_details? : Json?) -> Self
+pub fn PassResult::manifest_details(Self) -> @json.Json?
+pub fn PassResult::new(String, @lib.Module, notes? : Array[String], stack_layout? : Array[StackLayout], stages? : Array[String], manifest_details? : @json.Json?) -> Self
 pub fn PassResult::notes(Self) -> Array[String]
 pub fn PassResult::output(Self) -> @lib.Module
 pub fn PassResult::pass_name(Self) -> String
@@ -256,6 +275,7 @@ pub struct Pipeline {
 }
 pub fn Pipeline::builtin(InstrumentConfig) -> Self
 pub fn Pipeline::new(Array[&Pass]) -> Self
+pub fn Pipeline::plan(Self, @lib.Module) -> Result[InstrumentPlan, InstrumentError]
 pub fn Pipeline::run(Self, @lib.Module, manifest? : Bool, fuel_only? : Bool, stage? : (String) -> Unit) -> Result[PassResult, InstrumentError]
 
 pub(all) struct SemanticPlan {

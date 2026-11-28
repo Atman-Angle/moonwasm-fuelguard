@@ -1,4 +1,4 @@
-"""Benchmark the frozen tuning split on Linux."""
+"""Benchmark tuning or a frozen candidate's independent holdout on Linux."""
 import argparse
 import hashlib
 import inspect
@@ -15,9 +15,15 @@ import sys
 import time
 from pathlib import Path
 
-from dataset import BENCH, DATASET_SHA256, MANIFEST, ROOT, build_scale, check_start, sha256, write_json
+from dataset import (A17_HOLDOUT_MANIFEST, A17_HOLDOUT_SHA256, BENCH, DATASET_SHA256,
+                     MANIFEST, ROOT, build_scale, check_start, sha256, write_json)
+from performance_evidence import (FROZEN_BINARIES, FROZEN_LAYOUT, FUEL_V2_VARIANTS, PROPOSAL, cases_for,
+                                  configuration_digest, evidence_scope, json_digest, size_status,
+                                  source_hashes, timing_protocol, verify_candidate_lock,
+                                  verify_holdout_run)
 
 VARIANTS = ("original", "fuel", "p0")
+FORMAL_V2_VARIANTS = FUEL_V2_VARIANTS
 P1_VARIANTS = ("original", "p0", "p1")
 S20_VARIANTS = ("original", "fuel", "p0", "p1", "p2")
 PREFIX_VARIANTS = ("original", "p2", "p2-prefix")
@@ -30,7 +36,9 @@ PREFIX_PILOT_SAMPLES = 30
 CODEGEN = {"p0": "inline-per-instruction-v1", "p1": "p1-helper-v1",
            "p2": "p2-hybrid-loop-inline-sites21-v1", "p2-prefix": "p2-prefix-exact-v1",
            "join-span": "join-span-debit-first-v1", "join-span-cached": "join-span-packed-cache-v1",
-           "join-span-compact": "join-span-compact-v1", "join-span-compact-v2": "join-span-compact-v2"}
+           "join-span-compact": "join-span-compact-v1", "join-span-compact-v2": "join-span-compact-v2",
+           "fuel-v2": FROZEN_LAYOUT}
+S29_LAYOUTS = tuple(variant for variant in S29_VARIANTS if variant in CODEGEN)
 ENGINES = ("wasmoon", "wasmtime")
 ORIGINAL_BUILD_STAGES = (
     "read", "preflight", "decode", "input_policy", "validate_input", "input_limits",
@@ -45,6 +53,24 @@ S18_BUILD_STAGES = (*ORIGINAL_BUILD_STAGES[:15], *AUDIT_STAGES, *ORIGINAL_BUILD_
 BUILD_STAGES = (*S18_BUILD_STAGES[:9], "fuel_state", "validate_fuel_state", *S18_BUILD_STAGES[9:])
 FUEL_STAGES = tuple(phase for phase in BUILD_STAGES if phase not in
                     ("stack_rewrite", "validate_stack", *AUDIT_STAGES))
+FUEL_V2_BUILD_STAGES = (
+    "read", "preflight", "decode", "input_policy", "validate_input", "input_limits",
+    "module_index", "meter_site_analysis", "rewrite_plan", "fuel_state", "validate_fuel_state",
+    "fuel_rewrite", "validate_fuel", "growth_rewrite", "validate_growth", "stack_rewrite",
+    "validate_stack", "audit_references", "audit_stack_checks", "audit_validate_source",
+    "audit_validate_output", "audit_stack_layout", "local_coalescing",
+    "validate_local_coalescing", "post_local_coalescing_audit_validate_source",
+    "post_local_coalescing_audit_validate_output", "post_local_coalescing_audit_stack_layout",
+    "artifact_marker", "validate_pipeline_output",
+    "result", "validate_before_encode", "encode", "write",
+)
+FUEL_V2_ONLY_STAGES = (
+    "read", "preflight", "decode", "input_policy", "validate_input", "input_limits",
+    "module_index", "meter_site_analysis", "rewrite_plan", "fuel_state", "validate_fuel_state",
+    "fuel_rewrite", "validate_fuel", "growth_rewrite", "validate_growth",
+    "validate_pipeline_output", "result",
+    "validate_before_encode", "encode", "write",
+)
 HISTORICAL_DATASET_SHA256 = "de53b10ea85e3d714112fe46873135f563a58fa870b65bc40665b5efff37faa7"
 BENCH_MOON_VERSION = "moon 0.1.20261104 (940aa18 2026-11-04)\n\nFeature flags enabled: rr_moon_mod,rr_moon_pkg"
 S29_ENVIRONMENT_SHA256 = "67c4ff9963813333f8051be130667f56202649990cb5ae9fd7a5bf6ad8a0d427"
@@ -61,6 +87,8 @@ FD_WRITE = "wasi_snapshot_preview1.fd_write"
 
 
 def fuel_model(variant):
+    if variant == "fuel-v2":
+        return "fuel-v2"
     return "fuel-v1.2" if variant in (*CACHED_JOIN_VARIANTS[2:], *COMPACT_V2_VARIANTS[1:]) else "fuel-v1"
 
 
@@ -111,10 +139,11 @@ class Run:
         return stdout.read_text(encoding="utf-8"), row
 
 
-def read_dataset():
-    if sha256(MANIFEST) != DATASET_SHA256:
-        raise ValueError("requires the S25 frozen SIMD-free dataset manifest")
-    data = json.loads(MANIFEST.read_text(encoding="utf-8"))
+def read_dataset(scope="tuning", manifest=MANIFEST):
+    expected = A17_HOLDOUT_SHA256 if manifest == A17_HOLDOUT_MANIFEST else DATASET_SHA256
+    if sha256(manifest) != expected:
+        raise ValueError("requires the selected frozen SIMD-free dataset manifest")
+    data = json.loads(manifest.read_text(encoding="utf-8"))
     if data["schema"] != "fuelguard-bench-dataset-v1":
         raise ValueError("unexpected dataset")
     seen = set()
@@ -122,7 +151,7 @@ def read_dataset():
         if case["sha256"] in seen:
             raise ValueError(f"repeated module across dataset: {case['id']}")
         seen.add(case["sha256"])
-        if case["kind"] != "build":
+        if case["split"] == scope and case["kind"] != "build":
             source = ROOT / case["path"]
             if source.stat().st_size != case["bytes"] or sha256(source) != case["sha256"]:
                 raise ValueError(f"input changed: {case['id']}")
@@ -132,14 +161,14 @@ def read_dataset():
 
 def check_s29_environment(path, current):
     if sha256(path) != S29_ENVIRONMENT_SHA256:
-        raise ValueError("S29 requires the archived S26 environment lock")
+        raise ValueError("formal timing requires the archived S26 environment lock")
     reference = json.loads(path.read_bytes())
     for key in S29_ENVIRONMENT_FIELDS:
         if reference[key] != current[key]:
-            raise ValueError(f"S29 environment differs from S26: {key}")
+            raise ValueError(f"formal timing environment differs from S26: {key}")
     cpu_fields = r"^(?:processor|vendor_id|cpu family|model|model name|stepping|microcode)\s*:.*$"
     if re.findall(cpu_fields, reference["cpuinfo"], re.M) != re.findall(cpu_fields, current["cpuinfo"], re.M):
-        raise ValueError("S29 Linux CPU identity differs from S26")
+        raise ValueError("formal timing Linux CPU identity differs from S26")
 
 
 def check_s29_sampling_source(initial, supplemental):
@@ -161,13 +190,19 @@ def check_s29_sampling_source(initial, supplemental):
 
 
 def lock_run(run, data, binaries, lib, host_record, smoke, append_of, build_only, variants, cells,
-             prior_supplements):
+             prior_supplements, source_revision, *, scope, candidate_lock_sha256, source,
+             proposal_sha256, manifest):
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise RuntimeError("benchmark requires Linux x86_64")
     host = json.loads(host_record.read_bytes())
-    if host["ac"] is not True or "381b4222-f694-41f0-9685-ff5bb260df2e" not in host["scheme"]:
+    historical_environment = variants != FORMAL_V2_VARIANTS or (run.out / "s26-environment.json").is_file()
+    if historical_environment and (
+            host["ac"] is not True or "381b4222-f694-41f0-9685-ff5bb260df2e" not in host["scheme"]):
         raise ValueError("run requires AC power and the frozen balanced power scheme")
-    os.sched_setaffinity(0, {data["sampling"]["cpu"]})
+    affinity = os.sched_getaffinity(0)
+    requested_cpu = data["sampling"]["cpu"]
+    cpu = requested_cpu if historical_environment or requested_cpu in affinity else min(affinity)
+    os.sched_setaffinity(0, {cpu})
     _, hard = resource.getrlimit(resource.RLIMIT_STACK)
     resource.setrlimit(resource.RLIMIT_STACK, (8388608, hard))
     for name, argv in (("moon", ["moon", "version"]),
@@ -175,7 +210,7 @@ def lock_run(run, data, binaries, lib, host_record, smoke, append_of, build_only
         stdout, _ = run.command("version-" + name, argv)
         # The corpus producer and the frozen Linux instrumenter are separate.
         expected = BENCH_MOON_VERSION if name == "moon" else data["toolchain"][name]
-        if stdout.strip() != expected:
+        if historical_environment and stdout.strip() != expected:
             raise RuntimeError(f"unfrozen tool version: {name}")
     tools = {}
     for name in ("gcc", "moon", "moonc", "moonrun", "wasm-tools", "wasmtime"):
@@ -184,20 +219,17 @@ def lock_run(run, data, binaries, lib, host_record, smoke, append_of, build_only
         tools[name] = {"sha256": sha256(path), "version": stdout.strip(), "path": str(path)}
     if not tools["wasmtime"]["version"].startswith("wasmtime 50.0.0 "):
         raise RuntimeError("requires Wasmtime 50.0.0")
-    evidence_files = [path for path in ROOT.rglob("*") if path.is_file()
-                      and set(path.relative_to(ROOT).parts).isdisjoint(
-                          {".git", "_build", ".mooncakes", "__pycache__", "evidence"})
-                      and path.suffix in {".mbt", ".mbti", ".c", ".py", ".pkg", ".mod", ".work"}]
-    source = {path.relative_to(ROOT).as_posix(): sha256(path) for path in sorted(evidence_files)}
-    head, _ = run.command("git-head", ["git", "rev-parse", "HEAD"])
-    shutil.copyfile(MANIFEST, run.out / "dataset.json")
+    if source_revision is None:
+        head, _ = run.command("git-head", ["git", "rev-parse", "HEAD"])
+        source_revision = head.strip()
+    shutil.copyfile(manifest, run.out / "dataset.json")
     frozen_workers = run.out / "frozen-workers.json"
     sampling_source = None
-    if variants == S29_VARIANTS:
+    if variants in (S29_VARIANTS, FORMAL_V2_VARIANTS):
         methods = "\n".join(inspect.getsource(method) for method in (Run.command, measure))
         sampling_source = hashlib.sha256(methods.encode()).hexdigest()
     write_json(run.out / "environment.json", dict(
-        head=head.strip(), source=source, dataset_sha256=sha256(MANIFEST), smoke=smoke, build_only=build_only,
+        head=source_revision, source=source, dataset_sha256=sha256(manifest), smoke=smoke, build_only=build_only,
         variants=variants, cells=sorted(cells) if cells else None,
         append_of=sha256(append_of / "environment.json") if append_of else None,
         prior_supplements=[sha256(path / "environment.json") for path in prior_supplements],
@@ -212,8 +244,11 @@ def lock_run(run, data, binaries, lib, host_record, smoke, append_of, build_only
         start_utc_ns=time.time_ns(), load_before=os.getloadavg(),
         wasmoon="0.18.0; x64 JIT with cancellation-capable codegen, 16 MiB fiber",
         wasmtime="50.0.0 C API; Cranelift, no cache; fuel/epoch/parallel compilation off; 512 KiB Wasm stack",
+        performance_scope=scope, candidate_lock_sha256=candidate_lock_sha256,
+        configuration_sha256=configuration_digest(data), proposal_sha256=proposal_sha256,
+        python_sha256=sha256(Path(sys.executable)),
     ))
-    if variants == S29_VARIANTS:
+    if (run.out / "s26-environment.json").is_file():
         current = json.loads((run.out / "environment.json").read_bytes())
         check_s29_environment(run.out / "s26-environment.json", current)
 
@@ -245,7 +280,9 @@ def populate(run, cases, builder, cli, build_processes, variants=VARIANTS):
                 stdout, row = run.command(
                     label, native_build_argv(builder, variant, case, path, rep))
                 phases = {phase: int(ns) for phase, ns in map(str.split, stdout.splitlines())}
-                if tuple(phases) != (FUEL_STAGES if variant == "fuel" else BUILD_STAGES):
+                expected_stages = (FUEL_V2_ONLY_STAGES if variant == "fuel" else
+                                   FUEL_V2_BUILD_STAGES if variant == "fuel-v2" else BUILD_STAGES)
+                if tuple(phases) != expected_stages:
                     raise ValueError(f"incomplete construction phases: {label}")
                 digest = sha256(product)
                 if rep == 0:
@@ -262,7 +299,7 @@ def populate(run, cases, builder, cli, build_processes, variants=VARIANTS):
         for variant in (name for name in variants if name in CODEGEN):
             cli_product = path / f"cli-{variant}.wasm"
             report = path / manifest_name(variant)
-            args = cli_build_argv(cli, variant, case, path)
+            args = cli_build_argv(cli, variant, case, path, explicit_layout=variant != "fuel-v2")
             _, row = run.command(f"{name}-cli-{variant}", args)
             digest = sha256(outputs[variant])
             if sha256(cli_product) != digest:
@@ -273,7 +310,14 @@ def populate(run, cases, builder, cli, build_processes, variants=VARIANTS):
                 run.command(f"{name}-verify-{report.stem}",
                             ["moonrun", cli, "verify", outputs[variant], "--report", report])
                 details = json.loads(report.read_bytes())
-                if (details["passes"] != ["FuelPass", "GrowthPass", "StackPass"]
+                passes_match = ("passes" not in details if variant == "fuel-v2" else
+                                details.get("passes") == ["FuelPass", "GrowthPass", "StackPass"])
+                expected_schema = "fuelguard-manifest-v2" if variant == "fuel-v2" else "fuelguard-manifest-v1"
+                if (details.get("schema") != expected_schema
+                        or (variant == "fuel-v2" and details.get("deterministic") is not True)
+                        or details.get("input_sha256") != case["sha256"]
+                        or details.get("output_sha256") != digest
+                        or not passes_match
                         or details["instrumentation"]["codegen"] != CODEGEN[variant]
                         or details["instrumentation"]["fuel_model"] != fuel_model(variant)):
                     raise ValueError(f"wrong production metadata: {name}/{variant}")
@@ -281,10 +325,10 @@ def populate(run, cases, builder, cli, build_processes, variants=VARIANTS):
         for variant, artifact in outputs.items():
             size = artifact.stat().st_size
             limit = original.stat().st_size
-            status = "PASS" if (size <= limit * 2 if limit >= 10240 else size - limit <= 10240) else "FAIL"
+            status = size_status(limit, size)
             volumes.append(dict(case=name, kind=case["kind"], variant=variant, bytes=size,
                                 sha256=sha256(artifact), original_bytes=limit,
-                                a19=status if case["kind"] != "build" and variant in CODEGEN else None,
+                                a19=status if case["kind"] == "application" and variant in CODEGEN else None,
                                 sidecar_bytes=reports.get(variant)))
         artifacts[name] = (expected, [outputs[key] for key in variants])
         write_json(run.out / "builds.json", builds)
@@ -335,7 +379,7 @@ def run_s29_checks(run, cases, cli):
     shutil.copy2(ROOT / S29_DEBUG_CLI, run.out / "a18-instrument.wasm")
     case = next(case for case in cases if case["id"] == S29_DETERMINISM_CASE)
     path = run.out / case["id"]
-    for variant in CODEGEN:
+    for variant in S29_LAYOUTS:
         expected = (sha256(path / f"{variant}-0.wasm"), sha256(path / manifest_name(variant)))
         for repetition in (2, 3):
             suffix = f"-repro-{repetition}"
@@ -403,6 +447,8 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--wasmtime-c-api", required=True, type=Path)
     parser.add_argument("--host-record", required=True, type=Path)
+    parser.add_argument("--source-revision",
+                        help="Git HEAD captured before copying a frozen source tree without .git metadata")
     parser.add_argument("--frozen-workers", type=Path,
                         help="reuse verified engine binaries from an archived run on this dataset")
     parser.add_argument("--s26-environment", type=Path,
@@ -413,6 +459,8 @@ def main():
                             help="interleave original, fuel-only P0 and all full layouts")
     comparison.add_argument("--compare-s29", action="store_true",
                             help="formally compare all seven full layouts on the frozen tuning split")
+    comparison.add_argument("--compare-fuel-v2", action="store_true",
+                            help="measure the single production Fuel v2 layout")
     comparison.add_argument("--compare-prefix", action="store_true",
                             help="pilot the exact prefix candidate against P2 and the original")
     comparison.add_argument("--compare-join-span", action="store_true",
@@ -429,12 +477,33 @@ def main():
                         help="append three processes per cell to an initial run and any ordered S29 supplements")
     parser.add_argument("--cell", action="append", nargs=3, metavar=("ENGINE", "CASE", "WINDOW"),
                         help="with --append-to, sample only the specified borderline cells")
+    parser.add_argument("--holdout", action="store_true",
+                        help="independently confirm a frozen production Fuel v2 candidate")
+    parser.add_argument("--candidate-lock", type=Path, help="pre-existing candidate freeze record")
+    parser.add_argument("--candidate-run", type=Path, help="validated tuning archive named by the freeze")
+    parser.add_argument("--a17-holdout-dataset", action="store_true",
+                        help="use the fresh, frozen A17 holdout split with Fuel v2")
     opts = parser.parse_args()
+    scope = "holdout" if opts.holdout else "tuning"
+    if opts.a17_holdout_dataset and not opts.compare_fuel_v2:
+        parser.error("--a17-holdout-dataset requires --compare-fuel-v2")
+    manifest = A17_HOLDOUT_MANIFEST if opts.a17_holdout_dataset else MANIFEST
+    if opts.holdout:
+        if (not opts.compare_fuel_v2 or not opts.candidate_lock or not opts.candidate_run
+                or opts.smoke or opts.build_only or opts.frozen_workers or opts.s26_environment
+                or opts.append_to):
+            parser.error("--holdout requires --compare-fuel-v2, --candidate-lock and --candidate-run "
+                         "with one fixed sampling run and frozen workers")
+    elif opts.candidate_lock or opts.candidate_run:
+        parser.error("candidate freeze options require --holdout")
     pilot = opts.compare_prefix or opts.compare_join_span or opts.compare_join_cached or opts.compare_join_compact or opts.compare_join_compact_v2
     if pilot and (opts.smoke or opts.append_to):
         parser.error("pilot comparisons use their own sampling protocol")
-    if bool(opts.s26_environment) != opts.compare_s29 or (opts.compare_s29 and opts.frozen_workers):
-        parser.error("--compare-s29 requires --s26-environment and its nine-module workers")
+    formal_mode = opts.compare_s29 or opts.compare_fuel_v2
+    if (opts.compare_s29 and not opts.s26_environment) or (opts.s26_environment and not formal_mode):
+        parser.error("--compare-s29 requires --s26-environment; Fuel v2 tuning can also use it")
+    if opts.compare_s29 and opts.frozen_workers:
+        parser.error("--compare-s29 builds its nine-module workers from the frozen source")
     if opts.cell and not opts.append_to:
         parser.error("--cell requires --append-to")
     if opts.append_to and (opts.build_only or opts.smoke):
@@ -442,63 +511,83 @@ def main():
     prior_supplements = []
     if opts.append_to:
         opts.append_to, *prior_supplements = (path.resolve() for path in opts.append_to)
-        if prior_supplements and not opts.compare_s29:
-            parser.error("only S29 accepts a chain of supplemental runs")
+        if prior_supplements and not formal_mode:
+            parser.error("only formal comparisons accept a chain of supplemental runs")
         history = [opts.append_to, *prior_supplements]
         if any(path.parent != opts.out.resolve().parent for path in history):
             parser.error("initial and supplemental run directories must share a parent")
         if len(set([*history, opts.out.resolve()])) != len(history) + 1:
             parser.error("supplemental runs require distinct output directories")
+    source = source_hashes()
+    proposal_sha256 = sha256(PROPOSAL)
+    if opts.holdout:
+        archive = opts.candidate_run.resolve()
+        freeze_sha = sha256(opts.candidate_lock)
+        identity, _ = verify_candidate_lock(opts.candidate_lock, archive / "environment.json",
+                                            archive / "finished.json")
+        if (identity["source_sha256"] != json_digest(source)
+                or identity["proposal_sha256"] != proposal_sha256
+                or (opts.source_revision and opts.source_revision != identity["head"])):
+            raise ValueError("working source or proposal differs from the frozen candidate")
+        opts.source_revision = identity["head"]
+        from summarize import reconstruct, validate_construction
+
+        archived_dataset, archived_variants, *_ = reconstruct([archive])
+        validate_construction(archive, archived_dataset, variants=archived_variants)
     lib = opts.wasmtime_c_api.resolve() / "lib/libwasmtime.so"
     if sha256(lib) != "3127ca42fe7cdd3f0a43a358e79177dcfedd46c1746329826403b9d854de6178":
         raise ValueError("requires the frozen Wasmtime 50.0.0 Linux x86_64 C API library")
-    data = read_dataset()
-    protocol = data["sampling"]
-    variants = (S29_VARIANTS if opts.compare_s29 else COMPACT_V2_VARIANTS if opts.compare_join_compact_v2
+    data = read_dataset(scope, manifest)
+    protocol = timing_protocol(data, scope)
+    variants = (S29_VARIANTS if opts.compare_s29 else FORMAL_V2_VARIANTS if opts.compare_fuel_v2
+                else COMPACT_V2_VARIANTS if opts.compare_join_compact_v2
                 else COMPACT_JOIN_VARIANTS if opts.compare_join_compact
                 else CACHED_JOIN_VARIANTS if opts.compare_join_cached else JOIN_VARIANTS if opts.compare_join_span
                 else PREFIX_VARIANTS if opts.compare_prefix
                 else S20_VARIANTS if opts.compare_layouts else P1_VARIANTS if opts.compare_p1 else VARIANTS)
     if pilot:
         protocol = {**protocol, "samples": PREFIX_PILOT_SAMPLES}
-    cases = [case for case in data["entries"] if case["split"] == "tuning"]
+    cases = cases_for(data, scope)
     cells = {tuple(cell) for cell in opts.cell} if opts.cell else None
     available = {(engine, case["id"], window) for engine in ENGINES
                  for case in cases for window in case["windows"]}
     if cells is not None and not cells.issubset(available):
-        parser.error("--cell must select an engine and an applicable tuning window")
-    if opts.compare_s29 and opts.append_to:
+        parser.error("--cell must select an engine and an applicable window of the selected split")
+    if formal_mode and opts.append_to:
         from summarize import summarize
 
         selection = summarize([opts.append_to, *prior_supplements])
+        previous = json.loads((opts.append_to / "environment.json").read_bytes())
+        if (evidence_scope(previous) != scope
+                or previous.get("candidate_lock_sha256") != (freeze_sha if opts.holdout else None)):
+            parser.error("supplement must use the initial run's scope and freeze record")
         required = {tuple(cell) for cell in selection["borderline_cells"]}
         if not required or (cells is not None and cells != required):
-            parser.error("S29 supplements must cover exactly the preceding report's borderline cells")
+            parser.error("formal supplements must cover exactly the preceding report's borderline cells")
         cells = required
     run = Run(opts.out.resolve())
     workspace = BENCH / "native"
     native = workspace / "_build/native/release/build/Atman-Angle/fuelguard-bench"
     workers = {}
-    reuse_s29 = opts.compare_s29 and opts.append_to
-    if not reuse_s29:
+    reuse_formal = (archive if opts.holdout else opts.append_to) if formal_mode else None
+    if not reuse_formal:
         run.command("build-worker-build", ["moon", "build", "--target", "native",
                     "--release", "build"], cwd=workspace)
         workers["build"] = shutil.copy2(native / "build/build.exe", run.out / "build")
-    if opts.compare_s29:
+    if opts.s26_environment:
         shutil.copyfile(opts.s26_environment, run.out / "s26-environment.json")
-    if reuse_s29:
-        previous = json.loads((opts.append_to / "environment.json").read_bytes())
-        for key, name in (("build", "build"), ("cli", "instrument.wasm"),
-                          ("wasmoon", "wasmoon"), ("wasmtime", "wasmtime-worker")):
-            binary = opts.append_to / name
+    if reuse_formal:
+        previous = json.loads((reuse_formal / "environment.json").read_bytes())
+        for key, name in FROZEN_BINARIES.items():
+            binary = reuse_formal / name
             if sha256(binary) != previous["binaries"][key]:
-                raise ValueError(f"S29 archived run binary changed: {key}")
+                raise ValueError(f"frozen run binary changed: {key}")
             workers[key] = shutil.copy2(binary, run.out / name)
     elif opts.frozen_workers:
         archive = opts.frozen_workers.resolve()
         record = archive / "environment.json"
         env = json.loads(record.read_bytes())
-        if (env["dataset_sha256"] != sha256(MANIFEST)
+        if (env["dataset_sha256"] != sha256(manifest)
                 or sha256(archive / "dataset.json") != env["dataset_sha256"]
                 or env["wasmtime_lib_sha256"] != sha256(lib)
                 or sha256(archive / "libwasmtime.so") != env["wasmtime_lib_sha256"]):
@@ -519,14 +608,22 @@ def main():
             "gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I", c_api / "include",
             BENCH / "wasmtime.c", "-L", c_api / "lib", "-Wl,-rpath,$ORIGIN",
             "-lwasmtime", "-o", workers["wasmtime"]])
-    if not reuse_s29:
+    if not reuse_formal:
         run.command("build-instrument-cli", ["moon", "build", "--target", "wasm", "--release",
                                            "cmd/instrument"])
         cli = ROOT / "_build/wasm/release/build/cmd/instrument/instrument.wasm"
         workers["cli"] = shutil.copy2(cli, run.out / "instrument.wasm")
     shutil.copy2(lib, run.out / lib.name)
+    if opts.holdout:
+        shutil.copyfile(opts.candidate_lock, run.out / "candidate-lock.json")
+        for name in ("environment", "finished"):
+            shutil.copyfile(archive / f"{name}.json", run.out / f"candidate-tuning-{name}.json")
     lock_run(run, data, workers, lib, opts.host_record, opts.smoke, opts.append_to, opts.build_only,
-             variants, cells, prior_supplements)
+             variants, cells, prior_supplements, opts.source_revision, scope=scope,
+             candidate_lock_sha256=freeze_sha if opts.holdout else None,
+             source=source, proposal_sha256=proposal_sha256, manifest=manifest)
+    if opts.holdout:
+        verify_holdout_run(run.out, json.loads((run.out / "environment.json").read_bytes()))
     if pilot:
         write_json(run.out / "pilot-protocol.json", protocol)
     if opts.append_to:
@@ -538,7 +635,7 @@ def main():
                 or tuple(previous.get("variants", VARIANTS)) != variants
                 or previous["smoke"] or opts.smoke or any(previous[key] != current[key] for key in fields)):
             raise ValueError("appended run differs from the frozen environment")
-        if opts.compare_s29:
+        if formal_mode:
             check_s29_sampling_source(previous, current)
         from summarize import validate_construction
 
@@ -560,14 +657,20 @@ def main():
         if opts.compare_s29 and not opts.smoke:
             from summarize import validate_construction
 
-            validate_construction(run.out, data, variants=variants)
+            validate_construction(run.out, data, variants=variants, in_progress=True)
             run_s29_checks(run, cases, workers["cli"])
         first_group = 0
     if not opts.build_only:
         measure(run, cases, workers, artifacts, protocol, opts.smoke, first_group, variants, cells)
+    if source_hashes() != source or sha256(PROPOSAL) != proposal_sha256:
+        raise ValueError("source or proposal changed during the benchmark")
     write_json(run.out / "finished.json", dict(
         finish_utc_ns=time.time_ns(), load_after=os.getloadavg(),
         samples_sha256=None if opts.build_only else sha256(run.out / "samples.jsonl"),
+        environment_sha256=sha256(run.out / "environment.json"),
+        commands_sha256=sha256(run.commands),
+        builds_sha256=None if opts.append_to else sha256(run.out / "builds.json"),
+        volumes_sha256=None if opts.append_to else sha256(run.out / "volumes.json"),
     ))
 
 
