@@ -644,15 +644,18 @@ fn verify_delivery_manifest(
 }
 
 ///|
-async fn read_delivery_file(path : String, input_limit? : Int64) -> Bytes {
+const MAX_MANIFEST_BYTES : Int64 = 16_777_216L
+
+///|
+async fn read_delivery_file(path : String, max_bytes? : Int64) -> Bytes {
   if @aio.kind(path) != @aio.Regular {
     raise DeliveryError("expected a regular file")
   }
   let file = @aio.open(path, mode=ReadOnly)
   defer file.close()
   let size = file.size()
-  if input_limit is Some(limit) && size > limit {
-    raise DeliveryError("module bytes \{size} exceeds input limit \{limit}")
+  if max_bytes is Some(limit) && size > limit {
+    raise DeliveryError("file bytes \{size} exceeds size limit \{limit}")
   }
   if file.kind() != @aio.Regular || size < 0L || size > 2_147_483_647L {
     raise DeliveryError("expected a regular file of representable size")
@@ -662,6 +665,11 @@ async fn read_delivery_file(path : String, input_limit? : Int64) -> Bytes {
     raise DeliveryError("file size changed during verification")
   }
   bytes
+}
+
+///|
+async fn read_manifest_file(path : String) -> Bytes {
+  read_delivery_file(path, max_bytes=MAX_MANIFEST_BYTES)
 }
 
 ///|
@@ -682,7 +690,7 @@ async fn verify_delivery_command(args : Array[String]) -> Int32 noraise {
     )
     return 2
   }
-  let manifest = read_delivery_file(manifest_path) catch {
+  let manifest = read_manifest_file(manifest_path) catch {
     error => return verify_read_error("manifest", manifest_path, error)
   }
   let wasm = read_delivery_file(wasm_path) catch {
