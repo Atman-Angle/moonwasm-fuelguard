@@ -51,6 +51,24 @@ async test "same-size staged corruption is detected before publication" {
 }
 
 ///|
+async test "oversized manifest is rejected before reading its contents" {
+  let dir = @aio.tmpdir(prefix="fuelguard-manifest-limit")
+  let report = dir + "/manifest.json"
+  let oversized = Bytes::makei((MAX_MANIFEST_BYTES + 1L).to_int(), _ => 0)
+  @aio.write_file(report, oversized)
+  let error = try {
+    let _ = read_manifest_file(report)
+    "success"
+  } catch {
+    DeliveryError(message) => message
+    error => raise error
+  }
+  assert_true(error.contains("exceeds size limit"))
+  @aio.remove(report)
+  @aio.rmdir(dir)
+}
+
+///|
 async test "a concurrent report creator wins and its bytes are preserved" {
   let dir = @aio.tmpdir(prefix="fuelguard-s15-race")
   let output = dir + "/out.wasm"

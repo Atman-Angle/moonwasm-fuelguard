@@ -28,7 +28,7 @@ async fn instrument_file(
     _ =>
       read_delivery_file(
         options.input_path,
-        input_limit=@core.PRODUCTION_MAX_INPUT_BYTES,
+        max_bytes=@core.PRODUCTION_MAX_INPUT_BYTES,
       ) catch {
         DeliveryError(message) =>
           return Err("failed to read input '\{options.input_path}': \{message}")

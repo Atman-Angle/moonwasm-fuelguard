@@ -48,14 +48,14 @@ async fn resolve_site_command(args : Array[String]) -> Int32 noraise {
   }
   let source = read_delivery_file(
     source_path,
-    input_limit=@core.PRODUCTION_MAX_INPUT_BYTES,
+    max_bytes=@core.PRODUCTION_MAX_INPUT_BYTES,
   ) catch {
     error => return verify_read_error("original Wasm", source_path, error)
   }
   let product = read_delivery_file(product_path) catch {
     error => return verify_read_error("protected Wasm", product_path, error)
   }
-  let report = read_delivery_file(report_path) catch {
+  let report = read_manifest_file(report_path) catch {
     error => return verify_read_error("manifest", report_path, error)
   }
   match resolve_delivery_site(source, product, report, site.to_int()) {
